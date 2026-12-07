@@ -25,7 +25,7 @@ Depuis Ubuntu WSL, avec Python 3.9+ et son module SQLite :
 
 ## Donner la CLI à un agent
 
-Le [guide agent](GUIDE-AGENT.md) contient une consigne à copier dans son prompt et les commandes JSON.
+`./botinuum --bot mon-bot context` produit le bloc à injecter dans les instructions de démarrage d’un agent. Le [guide agent](GUIDE-AGENT.md) explique l’intégration et donne les commandes JSON. Pour l’instant, Botinuum ne démarre pas d’agent lui-même.
 
 ## Rétention par bot
 

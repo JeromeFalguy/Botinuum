@@ -102,6 +102,14 @@ class CLIFlow(unittest.TestCase):
         self.assertEqual(self.j("--bot","review-gitlab","prune","--days","30")["ids"],[4])
         self.assertEqual(len(self.j("--bot","review-gitlab","list","--state","done")),1)
 
+    def test_context_is_scoped_and_does_not_read_or_create_database(self):
+        help_text=self.command("--bot","my-bot","context")
+        self.assertIn(f"--db {self.db} --bot my-bot list --json",help_text)
+        self.assertIn("--bot my-bot add --key",help_text)
+        self.assertFalse(self.db.exists())
+        self.add("data-not-for-prompt")
+        self.assertNotIn("data-not-for-prompt",self.command("context"))
+
     def test_invalid_retention_and_integration_not_available(self):
         self.command("prune","--days","0",error=2)
         self.command("prune","--apply",error=2)
