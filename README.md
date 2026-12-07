@@ -36,7 +36,29 @@ botinuum --bot revue reopen 1
 
 ## Donner la CLI à un agent
 
-`botinuum --bot mon-bot context` produit le bloc à injecter dans les instructions de démarrage d’un agent. Le [guide agent](GUIDE-AGENT.md) explique l’intégration et donne les commandes JSON. Pour l’instant, Botinuum ne démarre pas d’agent lui-même.
+`botinuum --bot mon-bot context` produit le bloc à injecter dans les instructions de démarrage d’un agent. Le [guide agent](GUIDE-AGENT.md) explique l’intégration et donne les commandes JSON. Le lanceur intégré l’injecte déjà pour Claude Code.
+
+## Lancer un bot Claude Code
+
+Claude Code **2.1.257+**, installé dans WSL et déjà authentifié, est nécessaire pour ce parcours. Les commandes de todo seules n’en dépendent pas. La première version du lanceur est locale : un bot, une session Claude persistante, des réveils manuels.
+
+```bash
+mkdir -p "$HOME/bots-botinuum"
+botinuum bot init --id revue --dir "$HOME/bots-botinuum/revue"
+botinuum bot run --dir "$HOME/bots-botinuum/revue" --prompt "Bonjour ! Quelle est ta mission ?"
+```
+
+Utilise un identifiant unique par bot : il sert aussi à sélectionner sa todo. Le dossier doit être neuf à l’initialisation. Modifie ensuite **SOUL.md** pour donner sa mission au bot, puis relance avec une autre demande. Exemple de validation sans accès à un dépôt de travail :
+
+1. Dans `SOUL.md`, demande que le premier mot des réponses soit `PAPRIKA`. Au premier réveil, demande au bot de retenir le mot `LUCIOLE` dans la conversation et affiche la réponse.
+2. Remplace la consigne `PAPRIKA` par `CUMIN`. Relance avec `--prompt "Quel mot t’ai-je demandé de retenir au premier réveil ?"`.
+3. La réponse attendue commence par `CUMIN` et mentionne `LUCIOLE`. Dans `runs/`, vérifie deux réveils réussis (`start`, puis `resume`) avec le **même** identifiant. Ce test n’est pas lancé automatiquement : il utilise ta session Claude Code.
+
+Le bot travaille dans son propre dossier. `AGENTS.md` porte le socle commun ; `CLAUDE.md` l’importe avec `@AGENTS.md`. À chaque réveil, Botinuum compose un fichier temporaire privé avec **SOUL.md**, la capacité todo et **MEMORY.md** (présentée comme des faits), puis le transmet à Claude via `--append-system-prompt-file`. Le drapeau `--system-prompt-snapshot off` lui demande de reconstruire le prompt à la reprise au lieu de réutiliser sa version initiale. Voir [les options Claude Code](https://code.claude.com/docs/en/cli-reference#system-prompt-flags).
+
+`state.json` garde l’identifiant déjà réservé. Si une reprise échoue, elle ne démarre pas une autre conversation en silence. Si Claude échoue avant d’avoir créé sa conversation, l’ID réservé peut être inutilisable : vérifie que la première session existe dans Claude Code ou crée explicitement un nouveau bot de test dans un autre dossier. Le journal `runs/` garde dates, ID et statut, pas les messages ; l’historique de conversation reste chez Claude Code. Les droits et approbations sont ceux de Claude Code : Botinuum n’active pas de contournement des permissions et ses fichiers de consignes ne sont pas un contrôle d’accès.
+
+Pas encore de cron, événements, pré-check, file de réveils ou autre moteur. Un lancement concurrent dans le même dossier est refusé. Exécuter le bot avec un modèle utilise ton accès Claude habituel.
 
 ## Rétention par bot
 
@@ -50,4 +72,4 @@ La durée est exprimée en jours de 24 h à partir du passage à `done`, pas de 
 
 ## Tests
 
-`cargo test --locked` lance les tests d’intégration de la CLI : état, isolation par bot, persistance, rétention, contexte et écritures concurrentes.
+`cargo test --locked` lance les tests d’intégration de la CLI : état, isolation par bot, persistance, rétention, contexte et écritures concurrentes. Le parcours du lanceur utilise un faux exécutable Claude : deux réveils, soul modifiée, todo accessible et même ID de session. Le comportement du modèle se valide séparément avec l’essai ci-dessus.

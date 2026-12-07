@@ -4,6 +4,8 @@ Ajoute la consigne ci-dessous dans le prompt de ton bot ou dans le fichier d’i
 
 ## Injecter la capacité à chaque lancement
 
+`botinuum bot run` injecte déjà ce bloc avec la mission et la mémoire du bot. Les étapes ci-dessous s’adressent à un autre lanceur ou à un agent démarré manuellement.
+
 Dans ton lanceur, ajoute la sortie de cette commande aux **instructions de démarrage** d’un agent, avant la tâche du jour :
 
 ```bash
