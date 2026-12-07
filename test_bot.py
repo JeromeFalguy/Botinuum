@@ -1,112 +1,112 @@
+from datetime import datetime, timezone, timedelta
 import json
 import os
 from pathlib import Path
-import stat
+import sqlite3
 import subprocess
 import sys
 import tempfile
 import unittest
 
-CLI=Path(__file__).with_name("botinuum").resolve()
-HOST="gitlab.example.test"
-TODOS="todos?state=pending&type=MergeRequest&per_page=100"
-
-
-def todo(i, *, action="review_requested", labels=None, draft=False, state="opened"):
-    u=f"https://{HOST}/team/app/-/merge_requests/{i}"
-    return {"id":i+30,"state":"pending","target_type":"MergeRequest","action_name":action,
-            "target_url":u,"created_at":f"2026-01-{i:02}T00:00:00Z",
-            "target":{"iid":i,"target_project_id":23,"title":f"MR {i}", "state":state,
-                      "web_url":u,"draft":draft,"labels":labels or []}}
+CLI = Path(__file__).with_name("botinuum").resolve()
 
 
 class CLIFlow(unittest.TestCase):
     def setUp(self):
-        self.home=tempfile.TemporaryDirectory()
-        self.addCleanup(self.home.cleanup)
-        self.root=Path(self.home.name)
-        self.db=self.root/"data.sqlite"
-        self.env=dict(os.environ,PATH=str(self.root)+os.pathsep+os.environ.get("PATH",""),
-                      TEST_GLAB_ROOT=str(self.root))
-        fake=self.root/"glab"
-        fake.write_text("#!"+sys.executable+"\n"+"""import json, os, sys
-from pathlib import Path
-r=Path(os.environ["TEST_GLAB_ROOT"])
-a=sys.argv[1:]
-assert a[:5]==["api","--hostname","gitlab.example.test","--method","GET"],a
-with (r/"calls").open("a") as f: f.write(a[-1]+"\\n")
-v=json.loads((r/"fixtures.json").read_text())[a[-1]]
-if isinstance(v,dict) and v.get("fail"): raise SystemExit(1)
-print(json.dumps(v))
-""")
-        fake.chmod(0o700)
+        d = tempfile.TemporaryDirectory()
+        self.addCleanup(d.cleanup)
+        self.root = Path(d.name)
+        self.db = self.root / "items.sqlite"
+        self.env = dict(os.environ, BOTINUUM_BOT="reader")
 
-    def cli(self,*args,ok=True):
-        p=subprocess.run([sys.executable,str(CLI),"--db",str(self.db),*args],env=self.env,
-                         capture_output=True,text=True,timeout=10)
-        self.assertEqual(p.returncode,0 if ok else 1,p.stdout+p.stderr)
-        return p.stdout if ok else p.stderr
+    def command(self, *args, error=0):
+        p = subprocess.run([sys.executable,str(CLI),"--db",str(self.db),*args],
+                           env=self.env,capture_output=True,text=True,timeout=10)
+        self.assertEqual(p.returncode,error,p.stderr)
+        return p.stdout if not error else p.stderr
 
-    def rows(self,*args):
-        return json.loads(self.cli("list","--json",*args))
+    def j(self, *args):
+        return json.loads(self.command(*args,"--json"))
 
-    def fixture(self):
-        d={TODOS:[todo(i) for i in range(1,8)]+[todo(7,labels=["security"]),
-            todo(8,labels=["urgent"],draft=True),todo(9,state="merged"),
-            {"state":"pending","target_type":"Issue"}]}
-        for i in range(1,8):
-            path=f"projects/23/merge_requests/{i}"
-            d[path]={"state":"opened","sha":f"revision-{i}","head_pipeline":{"status":"manual"}}
-            d[path+"/diffs?per_page=100"]=[{"new_path":"doc.md","diff":"don’t store"},
-                                           {"new_path":"db/migration.sql","diff":"private diff"}]
-        (self.root/"fixtures.json").write_text(json.dumps(d))
-        return d
+    def add(self, key, name=None):
+        opts = ["--bot",name] if name else []
+        return self.j(*opts,"add","--key",key,"--title",key)
 
-    def test_fill_five_priority_close_refill_and_no_duplicates(self):
-        self.fixture()
-        self.assertIn("5 item",self.cli("gitlab-prepare","--host",HOST))
-        r=self.rows()
-        self.assertEqual([x["title"] for x in r],["MR 7","MR 1","MR 2","MR 3","MR 4"])
-        self.assertIn("manual",self.cli("show",str(r[0]["id"])))
-        self.assertIn("db/migration.sql",r[0]["notes"])
-        self.assertNotIn("private diff",r[0]["notes"])
-        self.assertIn("0 item",self.cli("gitlab-prepare","--host",HOST))
-        self.cli("done",str(r[0]["id"]))
-        self.assertIn("1 item",self.cli("gitlab-prepare","--host",HOST))
-        self.assertEqual(len(self.rows()),5)
-        self.assertEqual(self.rows("--state","done")[0]["title"],"MR 7")
-        self.assertEqual(stat.S_IMODE(self.db.stat().st_mode),0o600)
-        self.assertNotIn("projects/23/merge_requests/8",(self.root/"calls").read_text())
+    def backdate(self, item, days, *, created=False):
+        stamp = (datetime.now(timezone.utc)-timedelta(days=days)).isoformat()
+        with sqlite3.connect(self.db) as db:
+            col = "created" if created else "completed"
+            db.execute(f"UPDATE items SET {col}=? WHERE id=?",(stamp,item))
 
-    def test_fail_without_partial_queue(self):
-        d=self.fixture()
-        d["projects/23/merge_requests/2"]={"fail":True}
-        (self.root/"fixtures.json").write_text(json.dumps(d))
-        self.assertIn("Lecture GitLab impossible",self.cli("gitlab-prepare","--host",HOST,ok=False))
-        self.assertEqual(self.rows(),[])
+    def test_create_idempotently_and_isolate_lists(self):
+        a = self.add("same")
+        self.assertTrue(a["created"])
+        self.assertEqual(self.add("same"), {"id":a["id"],"created":False})
+        b = self.add("same","other")
+        self.assertNotEqual(a["id"],b["id"])
+        self.assertEqual([x["id"] for x in self.j("list")],[a["id"]])
+        self.assertEqual([x["id"] for x in self.j("--bot","other","list")],[b["id"]])
+        self.command("--bot","other","done",str(a["id"]),error=1)
 
-    def test_generic_items_are_scoped_and_brief_does_not_close(self):
-        self.cli("add","--key","ticket","--title","Relire spécification")
-        (self.root/"brief").write_text("Vérifier le contrat.")
-        self.cli("brief","1","--file",str(self.root/"brief"))
-        self.assertIn("Vérifier le contrat.",self.cli("show","1"))
-        self.assertEqual(self.rows()[0]["state"],"todo")
-        self.assertEqual(self.cli("--bot","autre","list"),"Aucun item.\n")
-        self.cli("done","1")
-        self.cli("brief","1","--file",str(self.root/"brief"),ok=False)
-        self.cli("add","--key","ticket","--title","Autre titre")
-        self.assertEqual(len(self.rows("--state","done")),1)
-        self.cli("reopen","1")
-        self.assertEqual(self.rows()[0]["title"],"Relire spécification")
+    def test_notes_and_state_roundtrip(self):
+        a = str(self.add("item")["id"])
+        note = self.root/"note.md"
+        note.write_text("À vérifier.",encoding="utf-8")
+        self.assertEqual(self.j("note",a,"--file",str(note))["state"],"todo")
+        self.assertEqual(self.j("show",a)["brief"],"À vérifier.")
+        self.assertEqual(self.j("done",a)["state"],"done")
+        old = self.j("show",a)["completed"]
+        self.j("done",a)
+        self.assertEqual(self.j("show",a)["completed"],old)
+        self.assertFalse(self.add("item")["created"])
+        self.command("note",a,"--file",str(note),error=1)
+        self.assertEqual(self.j("reopen",a)["state"],"todo")
+        self.assertIsNone(self.j("show",a)["completed"])
 
-    def test_never_follow_untrusted_target_url(self):
-        d=self.fixture()
-        d[TODOS]=[todo(1)]
-        d[TODOS][0]["target"]["web_url"]="https://unrelated.example/-/merge_requests/1"
-        (self.root/"fixtures.json").write_text(json.dumps(d))
-        self.assertIn("0 item",self.cli("gitlab-prepare","--host",HOST))
-        self.assertEqual((self.root/"calls").read_text().splitlines(),[TODOS])
+    def test_retention_uses_completion_and_is_scoped_dry_run_first(self):
+        active=self.add("ancien mais actif")["id"]
+        recent=self.add("fini récemment")["id"]
+        reopened=self.add("rouvert")["id"]
+        other=self.add("autre bot","other")["id"]
+        expired=self.add("ancien terminé")["id"]
+        self.backdate(active,80,created=True)
+        self.backdate(recent,80,created=True)
+        for id in (recent,reopened,expired):
+            self.j("done",str(id))
+        self.j("--bot","other","done",str(other))
+        for id in (reopened,other,expired):
+            self.backdate(id,45)
+        self.j("reopen",str(reopened))
+        self.j("done",str(reopened))
+        preview=self.j("prune","--days","30")
+        self.assertEqual(preview,{"eligible":1,"deleted":0,"ids":[expired],"dry_run":True})
+        self.assertEqual(len(self.j("list","--state","all")),4)
+        actual=self.j("prune","--days","30","--apply")
+        self.assertEqual(actual,{"eligible":1,"deleted":1,"ids":[expired],"dry_run":False})
+        self.assertEqual({x["id"] for x in self.j("list","--state","all")},{active,recent,reopened})
+        self.assertEqual(self.j("--bot","other","list","--state","done")[0]["id"],other)
+        self.assertEqual(self.j("prune","--days","30","--apply")["deleted"],0)
+        self.assertGreater(self.add("nouveau")["id"],expired)
+
+    def test_legacy_db_is_read_without_erasing_data(self):
+        with sqlite3.connect(self.db) as db:
+            db.executescript("""CREATE TABLE items(
+               id INTEGER PRIMARY KEY, bot TEXT NOT NULL, item_key TEXT NOT NULL, title TEXT NOT NULL,
+               url TEXT NOT NULL, priority INTEGER NOT NULL, notes TEXT NOT NULL, revision TEXT NOT NULL,
+               state TEXT NOT NULL DEFAULT 'todo' CHECK(state IN ('todo','done')),
+               created TEXT NOT NULL, completed TEXT, brief TEXT NOT NULL DEFAULT '', UNIQUE(bot,item_key));
+               INSERT INTO items VALUES(4,'review-gitlab','legacy','Ancien item','',10,'notes','abc',
+                'done','2021-01-01T00:00:00+00:00','2021-01-02T00:00:00+00:00','ancien brief');""")
+        v=self.j("--bot","review-gitlab","show","4")
+        self.assertEqual((v["state"],v["brief"],v["revision"]),("done","ancien brief","abc"))
+        self.assertEqual(self.j("--bot","review-gitlab","prune","--days","30")["ids"],[4])
+        self.assertEqual(len(self.j("--bot","review-gitlab","list","--state","done")),1)
+
+    def test_invalid_retention_and_integration_not_available(self):
+        self.command("prune","--days","0",error=2)
+        self.command("prune","--apply",error=2)
+        self.command("gitlab-prepare","--host","example.invalid",error=2)
 
 
-if __name__=="__main__":
+if __name__ == "__main__":
     unittest.main()

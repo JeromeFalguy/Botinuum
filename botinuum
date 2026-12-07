@@ -1,22 +1,17 @@
 #!/usr/bin/env python3
-"""File locale d'items par bot. GitLab n'est utilisé qu'en lecture."""
+"""Une liste d’items persistante par bot, sans intégration externe."""
 import argparse
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 import json
 import os
 from pathlib import Path
 import re
 import sqlite3
-import subprocess
 import sys
 import unicodedata
 from urllib.parse import urlsplit
 
 STATE = Path(os.environ.get("XDG_STATE_HOME") or Path.home()/".local/state") / "bot-items" / "items.sqlite"
-RISK = ("migration", "auth", "permission", "schema", "lockfile", "gitlab-ci", "deploy", "contract", "route")
-STRONG = {"blocking", "blocker", "bloquant", "urgent", "critical", "p0", "p1", "priority::high",
-          "security", "sécurité", "high-risk", "breaking-change"}
-REASON = {"review_requested": 40, "assigned": 20, "mentioned": 10, "directly_addressed": 10}
 
 
 def now():
@@ -29,24 +24,15 @@ def clean(value, size=240):
     return "".join(c for c in value if not unicodedata.category(c).startswith("C")).strip()[:size]
 
 
-def posint(x):
-    return type(x) is int and x > 0
-
-
-def host_ok(host):
-    return len(host) <= 253 and all(re.fullmatch(r"[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?", p) for p in host.split("."))
-
-
-def valid_url(value, host=None):
+def valid_url(value):
     if not value:
         return ""
     if (len(value) > 2048 or any(c.isspace() or unicodedata.category(c).startswith("C") for c in value)
             or "\\" in value):
         raise ValueError("URL invalide.")
     u = urlsplit(value)
-    if (u.scheme != "https" or not u.hostname or u.username or u.password
-            or (host is not None and (u.hostname != host or u.port not in (443,None)))):
-        raise ValueError("Utilise un lien HTTPS sur l’hôte attendu, sans identifiants.")
+    if u.scheme not in ("http", "https") or not u.hostname or u.username or u.password:
+        raise ValueError("Utilise un lien HTTP(S) sans identifiants.")
     return value
 
 
@@ -61,13 +47,17 @@ def db_connect(path):
       url TEXT NOT NULL, priority INTEGER NOT NULL, notes TEXT NOT NULL, revision TEXT NOT NULL,
       state TEXT NOT NULL DEFAULT 'todo' CHECK(state IN ('todo','done')),
       created TEXT NOT NULL, completed TEXT, brief TEXT NOT NULL DEFAULT '', UNIQUE(bot,item_key))""")
+    db.execute("""CREATE TABLE IF NOT EXISTS item_highwater(
+        singleton INTEGER PRIMARY KEY CHECK(singleton=1), last_deleted_id INTEGER NOT NULL)""")
     return db
 
 
 def insert(db, bot, item):
     args = tuple(item[k] for k in ("key","title","url","priority","notes","revision"))
-    return db.execute("""INSERT INTO items(bot,item_key,title,url,priority,notes,revision,created)
-        VALUES(?,?,?,?,?,?,?,?) ON CONFLICT(bot,item_key) DO NOTHING""",(bot,*args,now())).rowcount
+    return db.execute("""INSERT INTO items(id,bot,item_key,title,url,priority,notes,revision,created)
+        VALUES(MAX((SELECT COALESCE(MAX(id),0) FROM items),
+                   COALESCE((SELECT last_deleted_id FROM item_highwater WHERE singleton=1),0))+1,
+               ?,?,?,?,?,?,?,?) ON CONFLICT(bot,item_key) DO NOTHING""",(bot,*args,now())).rowcount
 
 
 def list_items(db,bot,selected):
@@ -79,130 +69,46 @@ def list_items(db,bot,selected):
     return [dict(r) for r in db.execute(sql+" ORDER BY state DESC,priority DESC,id",args)]
 
 
-def glab_read(host, endpoint, many=False):
-    args = ["glab","api","--hostname",host,"--method","GET"]
-    if many:
-        args += ["--paginate"]
-    try:
-        p = subprocess.run(args + [endpoint],check=True,capture_output=True,timeout=35)
-    except FileNotFoundError:
-        raise ValueError("glab est absent. Installe-le dans ton WSL, puis connecte-le à GitLab.") from None
-    except subprocess.SubprocessError:
-        raise ValueError(f"Lecture GitLab impossible sur {host}. Vérifie VPN et glab auth status.") from None
-    body = p.stdout.decode("utf-8")
-    if not many:
-        x = json.loads(body)
-        if not isinstance(x,dict):
-            raise ValueError("GitLab : réponse objet attendue.")
-        return x
-    # Current glab returns a JSON array; support older concatenated pages too.
-    decoder, records = json.JSONDecoder(), []
-    while body.strip():
-        body=body.lstrip()
-        arr,end=decoder.raw_decode(body)
-        if not isinstance(arr,list):
-            raise ValueError("GitLab : réponse tableau attendue.")
-        records.extend(arr)
-        body=body[end:]
-    return records
+def retention_days(value):
+    days = int(value)
+    if not 1 <= days <= 36500:
+        raise argparse.ArgumentTypeError("La durée doit être comprise entre 1 et 36500 jours.")
+    return days
 
 
-def pick(todos, host):
-    chosen={}
-    for todo in todos:
-        if not isinstance(todo,dict) or todo.get("state") != "pending" or todo.get("target_type") != "MergeRequest":
-            continue
-        mr=todo.get("target")
-        if not isinstance(mr,dict) or mr.get("state")!="opened" or mr.get("draft") or mr.get("work_in_progress"):
-            continue
-        project_id=mr.get("target_project_id") or mr.get("project_id")
-        if not posint(project_id):
-            project=todo.get("project")
-            project_id=project.get("id") if isinstance(project,dict) else None
-        iid=mr.get("iid")
-        if not posint(project_id) or not posint(iid):
-            continue
-        try:
-            url=valid_url(mr.get("web_url") or todo.get("target_url") or "",host)
-        except (ValueError,TypeError):
-            continue
-        if not url:
-            continue
-        raw_labels=mr.get("labels")
-        labels=[clean(v,80) for v in raw_labels] if isinstance(raw_labels,list) else []
-        action=clean(todo.get("action_name"),50)
-        # One showable score and one oldest timestamp, not a purported AI judgment.
-        strong=sorted({x for x in labels if x.casefold() in STRONG})
-        score=REASON.get(action,0)+(60 if strong else 0)
-        key=f"gitlab:{host}:{project_id}:{iid}"
-        row={"key":key,"title":clean(mr.get("title")) or f"MR !{iid}","url":url,
-             "priority":score,"project_id":project_id,"iid":iid,"action":action,"labels":strong,
-             "created":clean(todo.get("created_at"),40) or "~"}
-        old=chosen.get(key)
-        if not old or (-score,row["created"]) < (-old["priority"],old["created"]):
-            chosen[key]=row
-    return sorted(chosen.values(),key=lambda x:(-x["priority"],x["created"],x["key"]))
-
-
-def prepare(row, details, diffs):
-    def risk(f):
-        return any(v in f.casefold() for v in RISK)
-    changed=sorted({clean(x.get("new_path") or x.get("old_path"),300) for x in diffs if isinstance(x,dict)}-{""},
-                   key=lambda f:(not risk(f),f))
-    p=details.get("head_pipeline")
-    pipeline=clean(p.get("status"),50) if isinstance(p,dict) else ""
-    rev=clean(details.get("sha"),100)
-    notes=[f"Signal GitLab : {row['action'] or 'todo'}.",
-           f"Libellés prioritaires : {', '.join(row['labels']) or 'aucun relevé'}.",
-           f"Pipeline de la MR : {pipeline or 'non disponible'}.",
-           f"Révision préparée : {rev or 'non renseignée'}."]
-    if changed:
-        notes.append(f"Fichiers retournés par GitLab : {len(changed)} (jusqu’à 20 ci-dessous ; GitLab peut plafonner le diff).")
-        notes += [("À regarder : " if risk(f) else "Fichier : ")+f for f in changed[:20]]
-    else:
-        notes.append("Aucun fichier disponible : ouvre le diff GitLab pour relire.")
-    notes.append("Préparation automatique, pas une relecture. Vérifie le contrat et les tests autour des zones touchées.")
-    return dict(row,notes="\n".join(notes),revision=rev)
-
-
-def gitlab_prepare(db, bot, host, limit):
-    rows=pick(glab_read(host,"todos?state=pending&type=MergeRequest&per_page=100",True),host)
-    existing={r["item_key"] for r in list_items(db,bot,"all")}
-    todo_count=len(list_items(db,bot,"todo"))
-    slots=max(0,limit-todo_count)
-    fresh=[]
-    for row in rows:
-        if len(fresh)>=slots:
-            break
-        if row["key"] in existing:
-            continue
-        mr_path=f"projects/{row['project_id']}/merge_requests/{row['iid']}"
-        d=glab_read(host,mr_path)
-        if d.get("state")!="opened" or d.get("draft") or d.get("work_in_progress"):
-            continue
-        fresh.append(prepare(row,d,glab_read(host,mr_path+"/diffs?per_page=100",True)))
-    db.execute("BEGIN IMMEDIATE")
-    slots=max(0,limit-len(list_items(db,bot,"todo")))
-    made=0
-    for x in fresh:
-        if made>=slots:
-            break
-        made+=insert(db,bot,x)
-    db.commit()
-    return made
+def prune(db, bot, days, apply):
+    cutoff = (datetime.now(timezone.utc)-timedelta(days=days)).isoformat()
+    where = """bot=? AND state='done' AND completed IS NOT NULL
+              AND julianday(completed) <= julianday(?)"""
+    args = (bot,cutoff)
+    if apply:
+        db.execute("PRAGMA secure_delete=ON")
+        db.execute("BEGIN IMMEDIATE")
+    ids = [r["id"] for r in db.execute("SELECT id FROM items WHERE "+where+" ORDER BY id",args)]
+    removed = 0
+    if apply and ids:
+        db.execute("""INSERT INTO item_highwater(singleton,last_deleted_id) VALUES(1,?)
+          ON CONFLICT(singleton) DO UPDATE SET last_deleted_id=MAX(last_deleted_id,excluded.last_deleted_id)""",
+          (max(ids),))
+        removed = db.execute("DELETE FROM items WHERE "+where,args).rowcount
+    return {"eligible":len(ids),"deleted":removed,"ids":ids,"dry_run":not apply}
 
 
 def main():
     parser=argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--db",type=Path,default=STATE,help="fichier SQLite")
-    parser.add_argument("--bot",default="review-gitlab",help="nom de la liste à utiliser")
+    parser.add_argument("--bot", default=os.environ.get("BOTINUUM_BOT") or "default",
+                        help="nom de la liste (ou BOTINUUM_BOT)")
     sub=parser.add_subparsers(dest="action",required=True)
-    ls=sub.add_parser("list",help="liste des items à relire")
+    ls=sub.add_parser("list",help="lister les items du bot")
     ls.add_argument("--state",choices=["todo","done","all"],default="todo")
     ls.add_argument("--json",action="store_true")
     for x in ("show","done","reopen"):
-        sub.add_parser(x).add_argument("id",type=int)
-    annotate=sub.add_parser("brief",help="enregistrer le brief du bot sans valider la revue")
+        item_cmd=sub.add_parser(x)
+        item_cmd.add_argument("id",type=int)
+        item_cmd.add_argument("--json",action="store_true")
+    annotate=sub.add_parser("note",aliases=["brief"],help="enregistrer une note sans changer l’état")
+    annotate.add_argument("--json",action="store_true")
     annotate.add_argument("id",type=int)
     annotate.add_argument("--file",type=Path,required=True)
     add=sub.add_parser("add",help="créer un item générique préparé par le bot")
@@ -211,18 +117,24 @@ def main():
     add.add_argument("--url",default="")
     add.add_argument("--priority",type=int,default=0)
     add.add_argument("--notes-file",type=Path)
-    g=sub.add_parser("gitlab-prepare",help="compléter la file depuis la To-Do List GitLab (lecture seule)")
-    g.add_argument("--host",required=True)
-    g.add_argument("--limit",type=int,choices=range(1,11),default=5,metavar="1..10")
+    add.add_argument("--json",action="store_true")
+    purge=sub.add_parser("prune",help="purger les items terminés depuis au moins N jours")
+    purge.add_argument("--days",type=retention_days,required=True)
+    purge.add_argument("--apply",action="store_true",help="supprimer réellement (sinon aperçu)")
+    purge.add_argument("--json",action="store_true")
     args=parser.parse_args()
     if not re.fullmatch(r"[a-zA-Z0-9_-]{1,60}",args.bot):
         parser.error("--bot : lettres, chiffres, tirets et underscores.")
-    if args.action=="gitlab-prepare" and not host_ok(args.host):
-        parser.error("--host : nom DNS en minuscules sans protocole, port ou chemin.")
     try:
         with db_connect(args.db) as db:
-            if args.action=="gitlab-prepare":
-                print(f"{gitlab_prepare(db,args.bot,args.host,args.limit)} item(s) ajouté(s).")
+            if args.action=="prune":
+                result=prune(db,args.bot,args.days,args.apply)
+                if args.json:
+                    print(json.dumps(result))
+                elif args.apply:
+                    print(f"{result['deleted']} item(s) supprimé(s).")
+                else:
+                    print(f"Aperçu : {result['eligible']} item(s) à supprimer. Ajoute --apply pour confirmer.")
             elif args.action=="add":
                 notes=""
                 if args.notes_file:
@@ -235,7 +147,10 @@ def main():
                     raise ValueError("Une clé et un titre non vides sont nécessaires.")
                 made=insert(db,args.bot,item)
                 item_id=db.execute("SELECT id FROM items WHERE bot=? AND item_key=?",(args.bot,item["key"])).fetchone()[0]
-                print(f"#{item_id} {'créé' if made else 'déjà présent, inchangé'}.")
+                if args.json:
+                    print(json.dumps({"id":item_id,"created":bool(made)}))
+                else:
+                    print(f"#{item_id} {'créé' if made else 'déjà présent, inchangé'}.")
             elif args.action=="list":
                 rows=list_items(db,args.bot,args.state)
                 if args.json:
@@ -249,28 +164,38 @@ def main():
                 r=db.execute("SELECT * FROM items WHERE bot=? AND id=?",(args.bot,args.id)).fetchone()
                 if not r:
                     raise ValueError("Item inconnu pour ce bot.")
-                if args.action=="brief":
+                if args.action in ("note", "brief"):
                     if r["state"]!="todo":
                         raise ValueError("Un item terminé ne peut pas être modifié ; rouvre-le d’abord.")
                     if args.file.stat().st_size>100_000:
-                        raise ValueError("Le brief dépasse 100 ko.")
+                        raise ValueError("La note dépasse 100 ko.")
                     brief=args.file.read_text(encoding="utf-8").strip()
                     if not brief:
-                        raise ValueError("Le brief est vide.")
-                    db.execute("UPDATE items SET brief=? WHERE bot=? AND id=?",(brief,args.bot,args.id))
-                    print(f"Brief enregistré sur #{args.id} ; l’item reste à relire.")
+                        raise ValueError("La note est vide.")
+                    if not db.execute("UPDATE items SET brief=? WHERE bot=? AND id=? AND state='todo'",
+                                      (brief,args.bot,args.id)).rowcount:
+                        raise ValueError("L’item n’est plus ouvert.")
+                    if args.json:
+                        print(json.dumps({"id":args.id,"state":r["state"]}))
+                    else:
+                        print(f"Note enregistrée sur #{args.id} ; état inchangé.")
+                elif args.action=="show" and args.json:
+                    print(json.dumps(dict(r),ensure_ascii=False))
                 elif args.action=="show":
                     print(f"#{r['id']} [{r['state']}] {r['title']}\n{r['url']}\n")
                     content=r["notes"]
                     if r["brief"]:
-                        content+="\n\nBrief du bot :\n"+r["brief"]
+                        content+="\n\nNote du bot :\n"+r["brief"]
                     print("".join(c for c in content if c in "\n\t" or not unicodedata.category(c).startswith("C")))
                 else:
                     status="done" if args.action=="done" else "todo"
                     if r["state"] != status:
-                        db.execute("UPDATE items SET state=?, completed=? WHERE bot=? AND id=?",
-                                   (status,now() if status=="done" else None,args.bot,args.id))
-                    print(f"#{args.id} → {status}")
+                        db.execute("UPDATE items SET state=?, completed=? WHERE bot=? AND id=? AND state<>?",
+                                   (status,now() if status=="done" else None,args.bot,args.id,status))
+                    if args.json:
+                        print(json.dumps({"id":args.id,"state":status}))
+                    else:
+                        print(f"#{args.id} → {status}")
     except (ValueError,OSError,sqlite3.Error,OverflowError) as e:
         print(f"botinuum: {e}",file=sys.stderr)
         return 1

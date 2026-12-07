@@ -2,46 +2,45 @@
 
 *Tes bots gardent le fil.*
 
-Une file persistante par bot. L’item appartient au bot, pas à une session Herdr, ni à une conversation du modèle. Tu peux reprendre la liste depuis un autre terminal du même WSL. Cette version est locale : Python 3.9+ et SQLite fourni par Python, sans framework, serveur, LLM embarqué ni dépendance à Herdr. La commande a été renommée de `bot` à `botinuum` ; le chemin de base SQLite ne change pas pour les utilisateurs du prototype.
+Une petite CLI pour gérer une liste d’items persistante par bot. L’agent choisit quoi ajouter ; Botinuum stocke et affiche la liste. Pas de connexion GitLab, pas de framework, pas de compte, pas de lancement d’agent.
 
-## Démarrer dans Ubuntu WSL
+## Prise en main
 
-Depuis le dossier décompressé, avec `glab` installé et déjà authentifié sur ton GitLab :
-
-```bash
-./botinuum gitlab-prepare --host gitlab.example.com
-./botinuum list
-./botinuum show 1  # remplace 1 par l’identifiant affiché
-./botinuum done 1  # après ta relecture, pas après celle du bot
-./botinuum list --state done
-```
-
-Remplace l’hôte par le tien. Voir [glab auth login](https://docs.gitlab.com/cli/auth/login/) ou `glab auth status`. Pour un GitLab pro, utilise l’accès local approuvé par ton organisation. Le programme ne demande ni ne stocke de jeton. Il ne fait que des requêtes GET et ne ferme pas la tâche GitLab, ne publie pas de commentaire, n’approuve ni ne fusionne.
-
-- `gitlab-prepare` complète jusqu’à **cinq items ouverts** par défaut (option `--limit`, de 1 à 10). Un nouveau passage, après un `done`, libère une place pour la MR suivante.
-- Source : les MR ouvertes et non brouillons de ta **To-Do List GitLab**, pas toutes les MR de ton entreprise. Priorité heuristique : libellés prioritaires, demande de review ou assignation ; plus ancien d’abord à score égal. Les mots-clés dans les chemins font remonter des fichiers dans le brief, pas le score de la MR. Il ne déduit pas le risque de la taille seule.
-- Pas de doublon pour une même instance, un même projet et une même MR. Un item terminé ne redevient pas ouvert à la prochaine lecture GitLab. Une nouvelle révision ne rouvre pas automatiquement l’item : la révision préparée s’affiche dans le brief. Utilise `reopen` pour remettre une carte en file ; recrée le brief si la branche a bougé.
-- Le brief initial indique notamment révision, état du pipeline et fichiers à regarder. Il ne stocke ni les diffs ni le contenu source lors de cette lecture et ne prétend pas avoir analysé le code. L’état du pipeline ne distingue pas à lui seul un job manuel d’un job en attente.
-- Les items et briefs restent dans SQLite. Par défaut : `${XDG_STATE_HOME:-$HOME/.local/state}/bot-items/items.sqlite`. Les notes que tu ajoutes peuvent contenir des informations privées ; n’ajoute pas de secrets. Un fichier importé est limité à 100 ko. Utilise une seule base locale, pas une base SQLite sur un partage réseau.
-
-## Un bot sans GitLab
+Depuis Ubuntu WSL, avec Python 3.9+ et son module SQLite :
 
 ```bash
-./botinuum --bot perso add --key livre-a-lire --title "Lire la spécification"
-./botinuum --bot perso list --json
-./botinuum --bot perso brief 2 --file brief.md   # utilise l’identifiant affiché
-./botinuum --bot perso done 2
-./botinuum --bot perso reopen 2
+./botinuum --bot revue add --key t42 --title "Vérifier le contrat"
+./botinuum --bot revue list
+./botinuum --bot revue show 1  # utiliser l’identifiant affiché
+./botinuum --bot revue note 1 --file note.md
+./botinuum --bot revue done 1
+./botinuum --bot revue list --state done
+./botinuum --bot revue reopen 1
 ```
 
-Pour appeler la CLI depuis Codex ou Claude Code avec tes droits habituels, voir [REVIEW-BOT.md](REVIEW-BOT.md). Rien ne démarre un agent tout seul. Pas de service distant ni de planification dans ce prototype. Le passage à `done` est une convention de workflow, pas un contrôle d’accès contre un autre processus du même utilisateur.
+- Chaque agent peut définir `BOTINUUM_BOT` dans son environnement, puis appeler la CLI sans répéter `--bot`. L’option `--bot` l’emporte ; sinon la liste par défaut est `default`.
+- Une même clé dans une même liste ne crée pas de doublon et ne réouvre pas un item terminé. Un item peut inclure un lien HTTP(S), une priorité numérique et une note locale. Les liens ne sont jamais ouverts par la CLI.
+- `--json` est disponible sur toutes les commandes pour les scripts. Sur `add`, la sortie contient `id` et `created`. Sur `list` : un tableau, par défaut des items ouverts.
+- Le stockage est local : `${XDG_STATE_HOME:-$HOME/.local/state}/bot-items/items.sqlite`. Pour une autre base, `--db chemin.sqlite` avant la commande. Les commandes ne sont pas un contrôle d’accès contre un autre processus du même utilisateur.
 
-## Vérification
+## Donner la CLI à un agent
+
+Le [guide agent](GUIDE-AGENT.md) contient une consigne à copier dans son prompt et les commandes JSON.
+
+## Rétention par bot
 
 ```bash
-python3 -m unittest -v
+./botinuum --bot revue prune --days 30             # aperçu uniquement
+./botinuum --bot revue prune --days 30 --json      # aperçu avec les identifiants
+./botinuum --bot revue prune --days 30 --apply     # suppression définitive dans la base active
 ```
 
-Quatre tests de CLI passent sur un faux `glab` : cinq MR, ordre, limite et recharge après `done` ; conservation de l’historique ; file intacte sur erreur ; isolation entre bots, brief sans validation et refus des URL externes. Le parcours sur une vraie instance GitLab reste à vérifier.
+La durée est exprimée en jours de 24 h à partir du passage à `done`, pas de la création. Seuls les items terminés depuis au moins cette durée sont éligibles, dans la liste choisie. Rouvrir un item le protège ; le terminer à nouveau redémarre le délai. Les identifiants purgés ne sont pas réattribués. La CLI ne planifie aucune purge et ne modifie pas les sauvegardes.
 
-Sources : [To-Do List GitLab](https://docs.gitlab.com/api/todos/), [Merge Requests API](https://docs.gitlab.com/api/merge_requests/), [glab api](https://docs.gitlab.com/cli/api/).
+## Si tu as utilisé le prototype
+
+Aucun effacement ni changement de chemin de base à la mise à jour. Pour retrouver les anciennes données du bot par défaut, appelle `./botinuum --bot review-gitlab list --state all`. `brief` est conservé comme alias de `note`.
+
+## Tests
+
+`python3 -m unittest -v` couvre les commandes dans des bases temporaires, l’isolation par bot, la compatibilité avec les anciens items et les règles de rétention.
