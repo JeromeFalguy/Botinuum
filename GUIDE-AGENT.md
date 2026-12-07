@@ -7,14 +7,14 @@ Ajoute la consigne ci-dessous dans le prompt de ton bot ou dans le fichier d’i
 Dans ton lanceur, ajoute la sortie de cette commande aux **instructions de démarrage** d’un agent, avant la tâche du jour :
 
 ```bash
-./botinuum --bot mon-bot context
+botinuum --bot mon-bot context
 ```
 
 Utilise les mêmes options `--bot` et, si nécessaire, `--db` que pour la todo de ce bot. Le bloc contient la bonne commande avec les chemins absolus pour ce processus. Si l’agent tourne ailleurs, génère-le là où il exécutera la CLI. La commande ne lance aucun agent et ne charge ni n’affiche les items : l’agent lit sa todo à la demande. Pour un agent que tu démarres manuellement, tu peux aussi enregistrer ce bloc dans le fichier d’instructions qu’il lit.
 
 ## Consigne à copier
 
-> Tu as une todo persistante via Botinuum. Exécutable : `/chemin/vers/Botinuum/botinuum`. Ta liste : `mon-bot`. Utilise toujours `--bot mon-bot` avant la commande. Commence par lire les items ouverts ; crée un item quand une action concrète doit rester à faire. La CLI ne connaît pas ton domaine : la collecte et le tri éventuels relèvent de tes propres consignes.
+> Tu as une todo persistante via Botinuum. Exécutable : `/chemin/vers/le/binaire/botinuum`. Ta liste : `mon-bot`. Utilise toujours `--bot mon-bot` avant la commande. Commence par lire les items ouverts ; crée un item quand une action concrète doit rester à faire. La CLI ne connaît pas ton domaine : la collecte et le tri éventuels relèvent de tes propres consignes.
 >
 > Utilise `--json` pour lire les réponses. À la création, donne une clé stable pour la tâche et récupère l’identifiant `id` renvoyé. Si la clé existe déjà, l’item n’est pas modifié ; ne le recrée pas sous une autre clé pour contourner ce comportement.
 >
