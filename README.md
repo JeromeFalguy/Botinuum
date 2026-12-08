@@ -40,7 +40,7 @@ botinuum --bot revue reopen 1
 
 ## Lancer un bot Claude Code
 
-Claude Code **2.1.257+**, installé dans WSL et déjà authentifié, est nécessaire pour ce parcours. Les commandes de todo seules n’en dépendent pas. La première version du lanceur est locale : un bot, une session Claude persistante, des réveils manuels.
+Claude Code **2.1.257+**, installé dans WSL et déjà authentifié, est nécessaire pour ce parcours. Les commandes de todo seules n’en dépendent pas. Le lanceur est local : un bot, une session Claude persistante, des réveils manuels ou déclenchés.
 
 ```bash
 mkdir -p "$HOME/bots-botinuum"
@@ -58,7 +58,7 @@ Le bot travaille dans son propre dossier. `AGENTS.md` porte le socle commun ; `C
 
 `state.json` garde l’identifiant déjà réservé. Si une reprise échoue, elle ne démarre pas une autre conversation en silence. Si Claude échoue avant d’avoir créé sa conversation, l’ID réservé peut être inutilisable : vérifie que la première session existe dans Claude Code ou crée explicitement un nouveau bot de test dans un autre dossier. Le journal `runs/` garde dates, ID et statut, pas les messages ; l’historique de conversation reste chez Claude Code. Les droits et approbations sont ceux de Claude Code : Botinuum n’active pas de contournement des permissions et ses fichiers de consignes ne sont pas un contrôle d’accès.
 
-Pas encore de cron, événements, pré-check ni file de réveils. Un lancement concurrent dans le même dossier est refusé. Exécuter le bot avec un modèle utilise ton accès Claude habituel.
+Un lancement concurrent dans le même dossier est refusé. Exécuter le bot avec un modèle utilise ton accès Claude habituel.
 
 ## Lancer un bot Codex
 
@@ -95,10 +95,107 @@ l’historique. Le thread est repris par son ID ; si la reprise échoue, une
 nouvelle session n’est pas créée.
 `AGENTS.md` est chargé directement par Codex. Les réveils Codex ne demandent pas
 d’approbation interactive : le sandbox `workspace-write` autorise les écritures
-dans le dossier du bot sans escalade. Pour permettre au bot de modifier sa todo,
-passe toujours une base située dans ce dossier avec `--db`, comme ci-dessus.
+dans le dossier du bot sans escalade. Pour les réveils Codex, la base par défaut est `items.sqlite` dans le dossier du bot. Pour la consulter avec la CLI todo, précise `--db "$BOT/items.sqlite"`. Un éventuel `--db` personnalisé doit aussi être accessible au bot dans son sandbox ; réutilise le même chemin à chaque réveil.
 Pour changer de moteur, crée un autre bot : une session existante n’est pas
 convertible d’un moteur à l’autre.
+
+## Mission et prompt système
+
+Dans `bot.json`, `"systemPromptMode": "append"` est le mode par défaut,
+y compris pour un dossier déjà créé sans ce champ. Tu peux choisir `"replace"`
+pour un bot au rôle spécialisé :
+
+| Moteur | `append` | `replace` |
+| --- | --- | --- |
+| Claude Code | Conserve le prompt Claude et ajoute la mission, la mémoire et la todo. | Remplace le prompt Claude par le socle Botinuum et ce même contexte. Effectif au prochain réveil. |
+| Codex | Conserve les instructions de base Codex et reçoit le contexte Botinuum. | Remplace les instructions de base à la création du thread. La mission reste dans le bloc actualisé à chaque réveil. Choisir le mode **avant le premier réveil**. |
+
+Changer de mode ne modifie pas les permissions du moteur. La mission n’est
+pas un verrou : pour un bot de revue incapable de publier, donne-lui un
+accès GitLab en lecture seule. La logique MR ne fait pas partie de Botinuum.
+
+## Réveils automatiques, inspection et notifications
+
+Configure des déclencheurs dans `bot.json` (voir [l’exemple complet](examples/bot.json)).
+Un déclencheur contient un `type` (`schedule` ou `event`), un `prompt` et,
+facultativement, un `preCheck` :
+
+- `{"type":"todoOpen"}` : il doit exister au moins un item ouvert pour ce bot.
+  La vérification ne crée pas de base si elle n’existe pas.
+- `{"type":"fileExists","path":"pret"}` : un fichier ordinaire nommé `pret`
+  doit exister dans le dossier du bot. Le chemin doit être relatif, sans lien
+  symbolique. Un service distinct peut créer ce témoin selon ses propres règles.
+- Sans pré-check, le réveil est lancé. Aucun de ces checks n’appelle un modèle.
+  Un pré-check qui ne passe pas est journalisé en `skipped`. Un pré-check
+  cassé produit `precheck_error` et un code de sortie non nul.
+
+```bash
+botinuum bot wake --dir "$BOT" --trigger matin --json
+botinuum bot wake --dir "$BOT" --trigger signal --event-id reception-42 --json
+botinuum bot list --root "$(dirname "$BOT")" --json
+botinuum bot status --dir "$BOT" --json
+botinuum bot history --dir "$BOT" --limit 10 --json
+```
+
+**À heure fixe :** ajoute par exemple cette entrée avec `crontab -e`, une
+fois le premier essai manuel réussi. Remplace les chemins, vérifie le fuseau
+et utilise le même compte Linux, le même `HOME` et le même `CODEX_HOME` si
+tu en as personnalisé un. Ajoute le répertoire du moteur au `PATH` réel de
+cron (le compte doit déjà être connecté à Codex ou Claude Code).
+
+```cron
+PATH=/home/moi/.local/bin:/home/moi/.cargo/bin:/usr/local/bin:/usr/bin:/bin
+0 8 * * 1-5 /home/moi/.cargo/bin/botinuum bot wake --dir /home/moi/bots-botinuum/revue-codex --trigger matin --json >> /home/moi/botinuum-cron.log 2>&1
+```
+
+L’hôte et le service cron doivent être en fonctionnement. Le planning n’est
+pas embarqué dans Botinuum : s’il doit fonctionner PC éteint, installe
+Botinuum et le moteur sur une machine qui reste allumée. Le même appel CLI
+fonctionne aussi dans un service ou un timer systemd.
+
+**Sur événement :** un script ou service de confiance sur l’hôte appelle
+`bot wake` avec le nom configuré et un ID externe stable. L’ID est traité
+comme une donnée, pas comme une consigne. Rejouer le même ID sur le même
+déclencheur renvoie `duplicate` après un succès ou un saut ; après un échec,
+il peut être rejoué. Deux réveils du même bot ne tournent pas simultanément.
+Le service appelant doit réessayer si le verrou est pris : pas de file
+d’attente intégrée ni de garantie « exactement une fois » après un crash.
+Il n’y a pas de serveur HTTP à exposer. Garde le relais privé (par exemple,
+SSH sur ton réseau privé) ; opère avec le même compte qui possède le bot.
+
+**Notification de fin :** `bot wake --json` émet un seul résumé sans prompt,
+réponse ni contenu de la todo. Le [script wake-and-notify.sh](examples/wake-and-notify.sh)
+relaie les succès et les erreurs à un exécutable de ton choix sur stdin. Le
+script et le notificateur doivent rester **hors des dossiers modifiables
+par le bot**. Pas de service payant ou de destinataire par défaut.
+Enlève `--json` des arguments si tu utilises le script : il l’ajoute.
+
+```bash
+BOTINUUM_NOTIFY="$HOME/.local/bin/mon-notificateur" \
+  sh examples/wake-and-notify.sh --dir "$BOT" --trigger matin
+```
+
+Pour tester localement, utilise comme notificateur un exécutable qui lit le
+JSON et l’ajoute à un fichier privé. Le script ne notifie ni les réveils
+ignorés ni les doublons. Sans notificateur, le résumé est simplement écrit
+sur stdout. `bot run --json` inclut la réponse du chat pour un appel manuel ;
+elle n’est pas écrite dans l’historique Botinuum.
+
+## Recette sur ta machine
+
+1. Réinstalle depuis la racine du dépôt avec `cargo install --path . --locked`.
+2. Crée un dossier Codex et un dossier Claude avec des IDs distincts. Fais
+   deux réveils par moteur comme ci-dessus, puis modifie `SOUL.md` et vérifie
+   que le deuxième journal reprend le même identifiant et que la todo est
+   écrite. Vérifie `replace` avec un dossier Codex neuf (même moteur, autre ID).
+3. Reprends les `triggers` de l’exemple en gardant ton ID et ton moteur.
+   Réveille `signal` sans fichier `pret` : attends `skipped` et aucun appel
+   au moteur. Crée le fichier avec `touch "$BOT/pret"`, puis déclenche avec un
+   **nouvel** ID. Renvoie ce nouvel ID : attends `duplicate`.
+4. Appelle `matin` avec le script de notification, puis active ton cron de
+   test. Vérifie la dernière exécution avec `bot status --json` et
+   `bot history --json`. N’active jamais un planning de test à répétition
+   avec un modèle payant sans le vouloir.
 
 ## Rétention par bot
 
@@ -114,8 +211,14 @@ La durée est exprimée en jours de 24 h à partir du passage à `done`, pas de 
 
 `cargo test --locked` lance les tests d’intégration de la CLI : état, isolation par bot, persistance, rétention, contexte et écritures concurrentes. Le parcours du lanceur utilise un faux exécutable Claude : deux réveils, soul modifiée, todo accessible et même ID de session. Le lanceur Codex est testé avec un faux serveur JSON-RPC (création, reprise, mission actualisée et refus de changer le moteur). Le comportement des modèles se valide séparément avec les essais ci-dessus.
 
-Vérification d’intégration de la v0.3.0 : deux réveils avec le vrai binaire
-Codex CLI 0.120.0 et un serveur de modèle simulé sur `localhost` (sans clé ni
-appel facturé). La requête du deuxième réveil contenait bien l’historique du
-premier, les instructions d’`AGENTS.md` et le nouveau `SOUL.md`. Cela vérifie
-le protocole et la persistance, pas la réponse d’un modèle sur ton abonnement.
+Vérification de la v0.4.0 : 16 tests Rust. Le test supplémentaire ci-dessous
+a aussi passé avec le vrai binaire Codex CLI 0.120.0 et un serveur de modèle
+simulé sur `localhost` (sans clé ni appel facturé). Il vérifie deux réveils
+par mode, l’historique repris, `AGENTS.md`, `SOUL.md` actualisé et le remplacement
+des instructions de base en mode `replace`. Il ne valide ni le comportement
+d’un vrai modèle, ni le cron ou la connexion SSH de ton poste.
+
+```bash
+cargo build --locked
+python3 tests/codex_smoke.py target/debug/botinuum
+```

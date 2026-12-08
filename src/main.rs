@@ -214,12 +214,15 @@ fn run(cli: Cli) -> Result<()> {
             "--bot : lettres, chiffres, tirets et underscores (60 caractères au plus).".into(),
         );
     }
+    if let Command::Bot { command } = cli.command {
+        return bot::execute(command, cli.db.as_deref());
+    }
     let path = match cli.db {
         Some(path) => path,
         None => default_db()?,
     };
     let command = match cli.command {
-        Command::Bot { command } => return bot::execute(command, &path),
+        Command::Bot { .. } => unreachable!(),
         Command::Context => {
             println!("{}", context_text(bot, &path)?);
             return Ok(());

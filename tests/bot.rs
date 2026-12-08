@@ -26,7 +26,9 @@ if [ "$1" = "--version" ]; then
     printf '%s\n' "${TEST_CLAUDE_VERSION:-2.1.258} (Claude Code)"
     exit 0
 fi
-test "$1 $2 $3 $4 $5 $6" = '--print --output-format json --system-prompt-snapshot off --append-system-prompt-file'
+test "$1 $2 $3 $4 $5" = '--print --output-format json --system-prompt-snapshot off'
+case "$6" in --append-system-prompt-file|--system-prompt-file) ;; *) exit 89;; esac
+printf '%s' "$6" > "$TEST_OBSERVED.flag"
 test -f AGENTS.md
 test "$(cat CLAUDE.md)" = '@AGENTS.md'
 test -n "$BOTINUUM_BOT"
@@ -307,4 +309,197 @@ done
     let config = dir.join("bot.json");
     fs::write(config, r#"{"id":"codex-revue","agent":"claude"}"#).unwrap();
     failed(run().output().unwrap(), "moteur");
+}
+
+#[test]
+fn scheduled_wakes_skip_without_model_and_event_replays_do_not_start_twice() {
+    let a = TestBot::new();
+    fs::write(a.bot.join("bot.json"), r#"{
+        "id":"revue", "agent":"claude", "systemPromptMode":"replace",
+        "triggers":{
+          "matin":{"type":"schedule","prompt":"Réveil cron","preCheck":{"type":"fileExists","path":"ready"}},
+          "entree":{"type":"event","prompt":"Réveil événement"}
+        }
+    }"#).unwrap();
+    let wake = |trigger| {
+        let mut c = a.command();
+        c.args(["bot", "wake", "--dir"])
+            .arg(&a.bot)
+            .args(["--trigger", trigger, "--json"]);
+        c
+    };
+    let parse = |s: String| serde_json::from_str::<Value>(&s).unwrap();
+    assert_eq!(
+        parse(succeeded(wake("matin").output().unwrap()))["status"],
+        "skipped"
+    );
+    assert!(!a.bot.join("state.json").exists());
+    assert!(!a.temp.path().join("observed.flag").exists());
+    fs::write(a.bot.join("ready"), "").unwrap();
+    assert_eq!(
+        parse(succeeded(wake("matin").output().unwrap()))["status"],
+        "succeeded"
+    );
+    assert_eq!(a.observed("flag"), "--system-prompt-file");
+    assert!(
+        a.observed("prompt")
+            .contains("Ce dossier est ton espace de travail")
+    );
+    assert_eq!(a.observed("input"), "Réveil cron");
+    let state = a.state();
+    failed(wake("entree").output().unwrap(), "--event-id");
+    failed(
+        wake("matin").args(["--event-id", "abc"]).output().unwrap(),
+        "--event-id",
+    );
+    let first = parse(succeeded(
+        wake("entree").args(["--event-id", "abc"]).output().unwrap(),
+    ));
+    assert_eq!(first["status"], "succeeded");
+    let replay = parse(succeeded(
+        wake("entree").args(["--event-id", "abc"]).output().unwrap(),
+    ));
+    assert_eq!(replay["status"], "duplicate");
+    assert_eq!(replay["run_id"], first["id"]);
+    assert_eq!(a.state(), state);
+    assert_eq!(a.runs().len(), 3);
+    let status = parse(succeeded(
+        a.command()
+            .args(["bot", "status", "--json", "--dir"])
+            .arg(&a.bot)
+            .output()
+            .unwrap(),
+    ));
+    assert_eq!(status["status"], "idle");
+    assert_eq!(status["session_id"], state["session_id"]);
+    assert_eq!(status["systemPromptMode"], "replace");
+    let history = parse(succeeded(
+        a.command()
+            .args(["bot", "history", "--json", "--limit", "1", "--dir"])
+            .arg(&a.bot)
+            .output()
+            .unwrap(),
+    ));
+    assert_eq!(history.as_array().unwrap().len(), 1);
+    assert_eq!(history[0]["id"], first["id"]);
+}
+
+#[test]
+fn precheck_errors_are_logged_and_event_failures_can_be_retried() {
+    let a = TestBot::new();
+    succeeded(a.run().output().unwrap());
+    fs::write(a.bot.join("bot.json"), r#"{
+        "id":"revue", "agent":"claude",
+        "triggers":{
+          "blocked":{"type":"schedule","prompt":"x","preCheck":{"type":"fileExists","path":"../outside"}},
+          "retry":{"type":"event","prompt":"x","preCheck":{"type":"todoOpen"}}
+        }
+    }"#).unwrap();
+    let wake = |trigger| {
+        let mut c = a.command();
+        c.args(["bot", "wake", "--dir"])
+            .arg(&a.bot)
+            .args(["--trigger", trigger, "--json"]);
+        c
+    };
+    let bad = wake("blocked").output().unwrap();
+    assert!(!bad.status.success());
+    assert!(String::from_utf8_lossy(&bad.stdout).contains("precheck_error"));
+    let bad = wake("retry")
+        .args(["--event-id", "abc"])
+        .env("TEST_FAILURE", "1")
+        .output()
+        .unwrap();
+    assert!(!bad.status.success());
+    assert!(String::from_utf8_lossy(&bad.stdout).contains("failed"));
+    let result = succeeded(wake("retry").args(["--event-id", "abc"]).output().unwrap());
+    assert!(result.contains("succeeded"));
+    assert_eq!(a.runs().len(), 4);
+}
+
+#[test]
+fn notifications_report_terminal_runs_without_agent_text() {
+    let a = TestBot::new();
+    fs::write(
+        a.bot.join("bot.json"),
+        r#"{
+      "id":"revue", "agent":"claude",
+      "triggers":{"matin":{"type":"schedule","prompt":"Ne pas transmettre ce prompt"}}
+    }"#,
+    )
+    .unwrap();
+    let script = Path::new(env!("CARGO_MANIFEST_DIR")).join("examples/wake-and-notify.sh");
+    let notifier = a.temp.path().join("notifier");
+    fs::write(
+        &notifier,
+        "#!/bin/sh\ncat > \"$TEST_OBSERVED.notification\"\n",
+    )
+    .unwrap();
+    fs::set_permissions(&notifier, fs::Permissions::from_mode(0o700)).unwrap();
+    let invoke = |fail| {
+        let path = env::var_os("PATH").unwrap_or_default();
+        let path = env::join_paths(
+            std::iter::once(a.temp.path().to_path_buf()).chain(env::split_paths(&path)),
+        )
+        .unwrap();
+        Command::new("sh")
+            .arg(&script)
+            .args(["--db"])
+            .arg(&a.db)
+            .arg("--dir")
+            .arg(&a.bot)
+            .args(["--trigger", "matin"])
+            .env("PATH", path)
+            .env("BOTINUUM_BIN", env!("CARGO_BIN_EXE_botinuum"))
+            .env("BOTINUUM_NOTIFY", &notifier)
+            .env("TEST_OBSERVED", a.temp.path().join("observed"))
+            .env("TEST_BIN", env!("CARGO_BIN_EXE_botinuum"))
+            .env("TEST_DB", &a.db)
+            .env("TEST_FAILURE", fail)
+            .output()
+            .unwrap()
+    };
+    succeeded(invoke("0"));
+    let notice = a.observed("notification");
+    assert!(!notice.contains("Ne pas transmettre"));
+    assert!(!notice.contains("Réponse simulée"));
+    assert_eq!(
+        serde_json::from_str::<Value>(&notice).unwrap()["status"],
+        "succeeded"
+    );
+    assert!(!invoke("1").status.success());
+    assert_eq!(
+        serde_json::from_str::<Value>(&a.observed("notification")).unwrap()["status"],
+        "failed"
+    );
+}
+
+#[test]
+fn discovery_reports_a_locked_bot_and_ignores_unrelated_folders() {
+    let a = TestBot::new();
+    fs::create_dir(a.temp.path().join("autre dossier")).unwrap();
+    let invalid = a.temp.path().join("bot invalide");
+    fs::create_dir(&invalid).unwrap();
+    fs::write(invalid.join("bot.json"), "oops").unwrap();
+    let lock = fs::OpenOptions::new()
+        .write(true)
+        .read(true)
+        .create_new(true)
+        .open(a.bot.join(".run.lock"))
+        .unwrap();
+    FileExt::try_lock_exclusive(&lock).unwrap();
+    let out = succeeded(
+        a.command()
+            .args(["bot", "list", "--json", "--root"])
+            .arg(a.temp.path())
+            .output()
+            .unwrap(),
+    );
+    let bots: Vec<Value> = serde_json::from_str(&out).unwrap();
+    assert_eq!(bots.len(), 2);
+    assert!(bots.iter().any(|b| b["status"] == "invalid"));
+    assert!(
+        bots.iter()
+            .any(|b| b["status"] == "running" && b["id"] == "revue")
+    );
 }

@@ -1,0 +1,17 @@
+{
+  "id": "revue",
+  "agent": "codex",
+  "systemPromptMode": "append",
+  "triggers": {
+    "matin": {
+      "type": "schedule",
+      "prompt": "Examine les items ouverts de ma todo. N'en ferme aucun.",
+      "preCheck": { "type": "todoOpen" }
+    },
+    "signal": {
+      "type": "event",
+      "prompt": "Signale que le réveil de test a fonctionné.",
+      "preCheck": { "type": "fileExists", "path": "pret" }
+    }
+  }
+}

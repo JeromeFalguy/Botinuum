@@ -1,10 +1,12 @@
 mod codex;
+mod ops;
 
 use crate::{context_text, store::Result, valid_bot_name};
 use clap::{Subcommand, ValueEnum};
 use fs2::FileExt;
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use std::{
+    collections::BTreeMap,
     fs::{self, File},
     io::{Read, Write},
     path::{Path, PathBuf},
@@ -39,13 +41,61 @@ pub enum BotCommand {
         dir: PathBuf,
         #[arg(long)]
         prompt: String,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Exécuter un déclencheur nommé dans bot.json.
+    Wake {
+        #[arg(long, default_value = ".")]
+        dir: PathBuf,
+        #[arg(long)]
+        trigger: String,
+        #[arg(long)]
+        event_id: Option<String>,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Découvrir les bots directement sous un dossier.
+    List {
+        #[arg(long)]
+        root: PathBuf,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Afficher l’état du bot et son dernier réveil.
+    Status {
+        #[arg(long, default_value = ".")]
+        dir: PathBuf,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Afficher les réveils récents, du plus récent au plus ancien.
+    History {
+        #[arg(long, default_value = ".")]
+        dir: PathBuf,
+        #[arg(long, default_value_t = 20, value_parser = clap::value_parser!(u32).range(1..=1000))]
+        limit: u32,
+        #[arg(long)]
+        json: bool,
     },
 }
-#[derive(Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields, rename_all = "camelCase")]
 struct BotConfig {
     id: String,
     agent: Agent,
+    #[serde(default)]
+    system_prompt_mode: PromptMode,
+    #[serde(default)]
+    triggers: BTreeMap<String, ops::Trigger>,
+}
+
+#[derive(Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+enum PromptMode {
+    #[default]
+    Append,
+    Replace,
 }
 #[derive(Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, ValueEnum)]
 #[serde(rename_all = "lowercase")]
@@ -61,16 +111,24 @@ struct Session {
     #[serde(default)]
     agent: Agent,
     session_id: Uuid,
+    #[serde(default)]
+    system_prompt_mode: PromptMode,
 }
-#[derive(Serialize)]
+#[derive(Serialize, Deserialize)]
 struct Run {
     id: Uuid,
-    trigger: &'static str,
+    trigger: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    trigger_name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    event_id: Option<String>,
     started_at_unix: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    started_at_unix_us: Option<u64>,
     finished_at_unix: Option<u64>,
-    mode: &'static str,
+    mode: String,
     session_id: Option<Uuid>,
-    status: &'static str,
+    status: String,
 }
 #[derive(Deserialize)]
 struct ClaudeResult {
@@ -81,12 +139,98 @@ struct ClaudeResult {
     result: String,
 }
 
-pub fn execute(command: BotCommand, db: &Path) -> Result<()> {
+pub fn execute(command: BotCommand, db: Option<&Path>) -> Result<()> {
     match command {
         BotCommand::Init { dir, id, agent } => init(&dir, &id, agent),
-        BotCommand::Run { dir, prompt } => wake(&dir, db, &prompt),
+        BotCommand::Run { dir, prompt, json } => wake(&dir, db, Wake::Manual(prompt), json),
+        BotCommand::Wake {
+            dir,
+            trigger,
+            event_id,
+            json,
+        } => wake(&dir, db, Wake::Configured { trigger, event_id }, json),
+        BotCommand::List { root, json } => {
+            let bots = ops::list(&root)?;
+            if json {
+                println!("{}", serde_json::to_string(&bots)?);
+            } else {
+                for bot in bots {
+                    println!("{} : {}", bot["directory"], bot["status"]);
+                }
+            }
+            Ok(())
+        }
+        BotCommand::Status { dir, json } => {
+            let config = load_config(&dir)?;
+            let info = ops::inspect(&dir, &config)?;
+            if json {
+                println!("{info}");
+            } else {
+                println!("{} ({}) : {}", config.id, info["agent"], info["status"]);
+                if let Some(id) = info["session_id"].as_str() {
+                    println!("Session : {id}");
+                }
+                if let Some(last) = info["last_run"]["status"].as_str() {
+                    println!("Dernier réveil : {last}");
+                }
+            }
+            Ok(())
+        }
+        BotCommand::History { dir, limit, json } => {
+            load_config(&dir)?;
+            let runs: Vec<_> = ops::history(&dir)?
+                .into_iter()
+                .take(limit as usize)
+                .collect();
+            if json {
+                println!("{}", serde_json::to_string(&runs)?);
+            } else {
+                for run in runs {
+                    println!(
+                        "{} {} {} {}",
+                        run.started_at_unix, run.id, run.trigger, run.status
+                    );
+                }
+            }
+            Ok(())
+        }
     }
 }
+
+enum Wake {
+    Manual(String),
+    Configured {
+        trigger: String,
+        event_id: Option<String>,
+    },
+}
+
+fn load_config(dir: &Path) -> Result<BotConfig> {
+    let config: BotConfig = read_json(&dir.join("bot.json"))?;
+    if !valid_bot_name(&config.id) {
+        return Err("ID de bot invalide dans bot.json.".into());
+    }
+    Ok(config)
+}
+fn load_session(dir: &Path, config: &BotConfig) -> Result<Option<Session>> {
+    let path = dir.join("state.json");
+    let session: Session = match fs::symlink_metadata(&path) {
+        Ok(_) => read_json(&path)?,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(e.into()),
+    };
+    if session.bot_id != config.id {
+        return Err("L’ID de bot ne correspond plus à la session enregistrée.".into());
+    }
+    if session.agent != config.agent {
+        return Err("Le moteur ne correspond plus à la session enregistrée.".into());
+    }
+    if session.agent == Agent::Codex && session.system_prompt_mode != config.system_prompt_mode {
+        return Err("Le mode du prompt Codex est fixé à la création de la session ; crée un nouveau bot pour le changer.".into());
+    }
+    Ok(Some(session))
+}
+
 fn read_text(path: &Path) -> Result<String> {
     let mut bytes = Vec::new();
     File::open(path)?
@@ -126,10 +270,7 @@ fn init(dir: &Path, id: &str, agent: Agent) -> Result<()> {
     fs::create_dir(dir.join("runs"))?;
     put_json(
         &dir.join("bot.json"),
-        &BotConfig {
-            id: id.into(),
-            agent,
-        },
+        &serde_json::json!({"id": id, "agent": agent, "systemPromptMode": "append", "triggers": {}}),
     )?;
     for (name, content) in [
         ("AGENTS.md", COMMON),
@@ -182,20 +323,67 @@ fn preamble_text(dir: &Path, db: &Path, id: &str) -> Result<String> {
         serde_json::to_string(&memory)?
     ))
 }
-fn preamble(dir: &Path, db: &Path, id: &str) -> Result<TempPath> {
+fn preamble(dir: &Path, db: &Path, id: &str, mode: PromptMode) -> Result<TempPath> {
     let mut f = NamedTempFile::new()?;
+    if mode == PromptMode::Replace {
+        writeln!(f, "{COMMON}")?;
+    }
     f.write_all(preamble_text(dir, db, id)?.as_bytes())?;
     f.flush()?;
     Ok(f.into_temp_path())
 }
-fn wake(dir: &Path, db: &Path, message: &str) -> Result<()> {
+
+fn wake(dir: &Path, db: Option<&Path>, wake: Wake, json: bool) -> Result<()> {
+    let dir = dir.canonicalize()?;
+    let config = load_config(&dir)?;
+    let db = match db {
+        Some(path) => std::path::absolute(path)?,
+        None if config.agent == Agent::Codex => dir.join("items.sqlite"),
+        None => crate::default_db()?,
+    };
+    let (trigger, name, event_id, message, check) = match &wake {
+        Wake::Manual(prompt) => ("manual", None, None, prompt, None),
+        Wake::Configured { trigger, event_id } => {
+            if !valid_bot_name(trigger) {
+                return Err("Nom de déclencheur invalide.".into());
+            }
+            let t = config
+                .triggers
+                .get(trigger)
+                .ok_or_else(|| format!("Déclencheur inconnu : {trigger}."))?;
+            if (t.kind == ops::TriggerKind::Event) != event_id.is_some() {
+                return Err(
+                    "--event-id est obligatoire pour un événement et interdit pour un planning."
+                        .into(),
+                );
+            }
+            if event_id.as_ref().is_some_and(|id| {
+                id.is_empty()
+                    || id.len() > 200
+                    || !id
+                        .bytes()
+                        .all(|c| c.is_ascii_alphanumeric() || b"-_.:".contains(&c))
+            }) {
+                return Err(
+                    "--event-id invalide : 1 à 200 caractères alphanumériques ou -_.:".into(),
+                );
+            }
+            let kind = if t.kind == ops::TriggerKind::Event {
+                "event"
+            } else {
+                "schedule"
+            };
+            (
+                kind,
+                Some(trigger.clone()),
+                event_id.clone(),
+                &t.prompt,
+                t.pre_check.as_ref(),
+            )
+        }
+    };
     if message.trim().is_empty() {
         return Err("Le message de réveil est vide.".into());
-    }
-    let dir = dir.canonicalize()?;
-    let config: BotConfig = read_json(&dir.join("bot.json"))?;
-    if !valid_bot_name(&config.id) {
-        return Err("ID de bot invalide dans bot.json.".into());
     }
     let lock = fs::OpenOptions::new()
         .read(true)
@@ -204,87 +392,132 @@ fn wake(dir: &Path, db: &Path, message: &str) -> Result<()> {
         .truncate(false)
         .open(dir.join(".run.lock"))?;
     FileExt::try_lock_exclusive(&lock).map_err(|e|format!("Bot indisponible : un réveil est déjà en cours ou le verrou n’est pas accessible ({e})."))?;
-    let state_path = dir.join("state.json");
-    let existing = match fs::symlink_metadata(&state_path) {
-        Ok(_) => Some(read_json::<Session>(&state_path)?),
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
-        Err(e) => return Err(e.into()),
-    };
-    if let Some(session) = &existing {
-        if session.bot_id != config.id {
-            return Err("L’ID de bot ne correspond plus à la session enregistrée.".into());
-        }
-        if session.agent != config.agent {
-            return Err("Le moteur ne correspond plus à la session enregistrée.".into());
+    let mut session = load_session(&dir, &config)?;
+    let resume = session.is_some();
+
+    if event_id.is_some() {
+        for run in ops::history(&dir)? {
+            if run.event_id == event_id
+                && run.trigger_name == name
+                && matches!(run.status.as_str(), "succeeded" | "skipped")
+            {
+                if json {
+                    println!(
+                        "{}",
+                        serde_json::json!({"status":"duplicate", "run_id":run.id, "bot_id":config.id})
+                    );
+                } else {
+                    println!("Événement déjà traité : {}.", run.id);
+                }
+                return Ok(());
+            }
         }
     }
-    let resume = existing.is_some();
-    let mut session = existing.or_else(|| {
-        (config.agent == Agent::Claude).then(|| Session {
-            bot_id: config.id.clone(),
-            agent: config.agent,
-            session_id: Uuid::new_v4(),
-        })
-    });
+
+    let started = SystemTime::now().duration_since(UNIX_EPOCH)?;
     let mut run = Run {
         id: Uuid::new_v4(),
-        trigger: "manual",
-        started_at_unix: unix_time()?,
+        trigger: trigger.into(),
+        trigger_name: name,
+        event_id,
+        started_at_unix: started.as_secs(),
+        started_at_unix_us: Some(started.as_micros().try_into()?),
         finished_at_unix: None,
-        mode: if resume { "resume" } else { "start" },
+        mode: if resume { "resume" } else { "start" }.into(),
         session_id: session.as_ref().map(|s| s.session_id),
-        status: "running",
+        status: "running".into(),
     };
     let log = dir
         .join("runs")
         .join(format!("{}-{}.json", run.started_at_unix, run.id));
     put_json(&log, &run)?;
-    let result = match config.agent {
-        Agent::Claude => run_claude(
-            &dir,
-            db,
-            &config.id,
-            &state_path,
-            session.as_ref().unwrap(),
-            resume,
-            message,
-        ),
-        Agent::Codex => codex::run(&dir, db, &config.id, &state_path, &mut session, message),
+    let mut status = "succeeded";
+    let result = match check.map_or(Ok(true), |check| check.allows(&dir, &db, &config.id)) {
+        Err(err) => {
+            status = "precheck_error";
+            Err(err)
+        }
+        Ok(false) => {
+            status = "skipped";
+            Ok(None)
+        }
+        Ok(true) => {
+            let state_path = dir.join("state.json");
+            let result = match config.agent {
+                Agent::Claude => {
+                    let s = session.get_or_insert_with(|| Session {
+                        bot_id: config.id.clone(),
+                        agent: config.agent,
+                        session_id: Uuid::new_v4(),
+                        system_prompt_mode: config.system_prompt_mode,
+                    });
+                    run_claude(&dir, &db, &config, &state_path, s, resume, message)
+                }
+                Agent::Codex => codex::run(&dir, &db, &config, &state_path, &mut session, message),
+            };
+            if result.is_err() {
+                status = "failed";
+            }
+            result.map(Some)
+        }
     };
-    run.session_id = session.as_ref().map(|s| s.session_id);
-    run.finished_at_unix = Some(unix_time()?);
-    run.status = if result.is_ok() {
-        "succeeded"
+    run.session_id = if state_is_present(&dir) {
+        session.as_ref().map(|s| s.session_id)
     } else {
-        "failed"
+        None
     };
+    run.finished_at_unix = Some(unix_time()?);
+    run.status = status.into();
     put_json(&log, &run)?;
-    println!("{}", result?);
+    if json {
+        let mut output = serde_json::to_value(&run)?;
+        output["bot_id"] = serde_json::json!(config.id);
+        if matches!(wake, Wake::Manual(_)) {
+            if let Ok(Some(ref answer)) = result {
+                output["response"] = serde_json::json!(answer);
+            }
+        }
+        println!("{output}");
+    }
+    let response = result?;
+    if !json {
+        match response {
+            Some(answer) => println!("{answer}"),
+            None => println!("Réveil ignoré par le pré-check."),
+        }
+    }
     Ok(())
 }
+fn state_is_present(dir: &Path) -> bool {
+    dir.join("state.json").is_file()
+}
+
 fn run_claude(
     dir: &Path,
     db: &Path,
-    id: &str,
+    config: &BotConfig,
     state_path: &Path,
     session: &Session,
     resume: bool,
     message: &str,
 ) -> Result<String> {
     check_claude(dir)?;
-    let instructions = preamble(dir, db, id)?;
+    let instructions = preamble(dir, db, &config.id, config.system_prompt_mode)?;
     let prompt_file: &Path = instructions.as_ref();
     let mut cmd = Command::new("claude");
     cmd.current_dir(dir)
-        .env("BOTINUUM_BOT", id)
+        .env("BOTINUUM_BOT", &config.id)
         .args([
             "--print",
             "--output-format",
             "json",
             "--system-prompt-snapshot",
             "off",
-            "--append-system-prompt-file",
         ])
+        .arg(match config.system_prompt_mode {
+            PromptMode::Append => "--append-system-prompt-file",
+            PromptMode::Replace => "--system-prompt-file",
+        })
         .arg(std::path::absolute(prompt_file)?)
         .arg(if resume { "--resume" } else { "--session-id" })
         .arg(session.session_id.to_string())
