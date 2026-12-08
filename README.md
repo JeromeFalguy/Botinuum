@@ -15,6 +15,11 @@ cargo install --path . --locked
 botinuum --version
 ```
 
+Le dépôt est un workspace Cargo : le package `botinuum` reste à la racine.
+Pour recevoir des webhooks, installe séparément le package optionnel
+`cargo install --path crates/relay --locked` (binaire `botinuum-relay`).
+Le [guide du relais GitHub/GitLab](relay/README.md) couvre son déploiement.
+
 Si le binaire n’est pas encore accessible, vérifie que `$HOME/.cargo/bin` est dans le PATH. Pour l’essayer sans l’installer : `cargo run -- --help`.
 
 ### Utiliser une todo
@@ -211,7 +216,7 @@ La durée est exprimée en jours de 24 h à partir du passage à `done`, pas de 
 
 ## Tests
 
-`cargo test --locked` lance les tests d’intégration de la CLI : état, isolation par bot, persistance, rétention, contexte et écritures concurrentes. Le parcours du lanceur utilise un faux exécutable Claude : deux réveils, soul modifiée, todo accessible et même ID de session. Le lanceur Codex est testé avec un faux serveur JSON-RPC (création, reprise, mission actualisée et refus de changer le moteur). Le comportement des modèles se valide séparément avec les essais ci-dessus.
+`cargo test --workspace --locked` teste les deux packages. Les tests de la CLI couvrent l’état, isolation par bot, persistance, rétention, contexte et écritures concurrentes. Le parcours du lanceur utilise un faux exécutable Claude : deux réveils, soul modifiée, todo accessible et même ID de session. Le lanceur Codex est testé avec un faux serveur JSON-RPC (création, reprise, mission actualisée et refus de changer le moteur). Le comportement des modèles se valide séparément avec les essais ci-dessus.
 
 Vérification de la v0.4.0 : 16 tests Rust. Le test supplémentaire ci-dessous
 a aussi passé avec le vrai binaire Codex CLI 0.120.0 et un serveur de modèle

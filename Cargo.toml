@@ -15,3 +15,8 @@ url = "2.5"
 fs2 = "0.4"
 tempfile = "3"
 uuid = { version = "1", features = ["v4", "serde"] }
+
+[workspace]
+members = ["crates/relay"]
+default-members = ["."]
+resolver = "3"

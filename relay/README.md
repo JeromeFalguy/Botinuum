@@ -2,12 +2,23 @@
 
 `GitHub ou GitLab → endpoint HTTPS → relais local → file SQLite → botinuum bot wake`
 
-Le cœur Botinuum reste en Rust et sans serveur HTTP. Le relais utilise
-Python **3.10+** et SQLite, sans paquet Python tiers. Il fonctionne
-sous Linux et WSL. Il ne consulte pas l’API du fournisseur et n’a besoin
-d’aucun jeton API. Il prend en charge les PR GitHub (y compris Enterprise
-Server) et les MR GitLab (SaaS ou Self-Managed). Les push isolés, issues et
+Le cœur Botinuum reste sans serveur HTTP. Le relais est un **binaire Rust
+optionnel**, `botinuum-relay`, dans le même workspace Cargo. Il fonctionne
+sous Linux et WSL, sans Python ni serveur SQLite externe. Il n’a pas besoin
+de jeton API. Il prend en charge les PR GitHub (y compris Enterprise Server)
+et les MR GitLab (SaaS ou Self-Managed). Les push isolés, issues et
 commentaires ne sont pas pris en charge.
+
+Depuis le dépôt :
+
+```bash
+cargo install --path . --locked             # botinuum, si nécessaire
+cargo install --path crates/relay --locked  # botinuum-relay
+```
+
+Le relais évolue indépendamment du cœur tant qu’il respecte la commande
+`botinuum bot wake --event-id … --event-data … --json` disponible dans
+Botinuum **0.5.0+**. Les deux packages ont leur propre version.
 
 ## Préparer le bot et la route
 
@@ -68,8 +79,8 @@ Il n’a pas besoin des secrets webhook. Pour la todo déjà configurée dans
 un autre chemin, indiquer `botDb` dans la route.
 
 ```bash
-python3 relay/relay.py --config "$HOME/botinuum-relay.json" serve --port 8484
-python3 relay/relay.py --config "$HOME/botinuum-relay.json" worker --watch
+botinuum-relay --config "$HOME/botinuum-relay.json" serve --port 8484
+botinuum-relay --config "$HOME/botinuum-relay.json" worker --watch
 ```
 
 Le serveur n’écoute que sur **127.0.0.1**. Créer sur un proxy HTTPS existant
@@ -77,7 +88,7 @@ une route qui transfère les POST et leurs en-têtes sans réécrire le corps :
 `https://adresse-du-relais/hooks/<nom-de-route>` vers
 `http://127.0.0.1:8484/hooks/<nom-de-route>`. Fixer une limite de corps
 et un débit raisonnables au proxy, laisser le buffering des requêtes activé.
-Ne pas exposer directement le serveur Python. Si GitLab/GitHub auto-hébergé
+Ne pas exposer directement le serveur HTTP du relais. Si GitLab/GitHub auto-hébergé
 peut joindre le proxy sur le LAN/VPN, aucun port public n’est nécessaire.
 Pour GitHub.com le proxy doit être joignable par GitHub ; les routes privées
 du LAN ne le sont pas. Aucune exposition ni installation n’est automatique.
@@ -94,7 +105,7 @@ est locale, plafonnée à 1 000 réveils en attente. Un worker par fichier
 SQLite ; pas de purge automatique des entrées ou des échecs.
 
 ```bash
-python3 relay/relay.py --config "$HOME/botinuum-relay.json" status
+botinuum-relay --config "$HOME/botinuum-relay.json" status
 botinuum bot history --dir "$HOME/bots/revue-github" --json
 ```
 
@@ -104,24 +115,29 @@ fichier de consignes ne limite pas les permissions : privilégier un bot
 isolé et des accès en lecture seule. Garder le relais, ses secrets et sa
 file hors des dossiers modifiables par les bots.
 
+## Passer du relais Python au relais Rust
+
+Si tu avais déjà essayé le relais Python, arrête ses deux processus avant
+de démarrer leurs équivalents Rust. **Le JSON de configuration, les routes,
+les secrets, la file SQLite et les IDs de déduplication restent compatibles** ;
+garde les mêmes chemins et noms de routes. Aucun changement de webhook
+n’est nécessaire si le proxy garde la même adresse.
+
 ## Vérification
 
 ```bash
-cargo test --locked
-cargo build --locked
-python3 -m unittest discover -s relay -p 'test_*.py'
-python3 relay/smoke.py target/debug/botinuum
+cargo test --workspace --locked
+cargo build --workspace --locked
+BOTINUUM_RELAY_E2E_CORE="$PWD/target/debug/botinuum" cargo test -p botinuum-relay --locked
 ```
 
-Le smoke test envoie un POST à la vraie interface HTTP locale, vérifie
-la signature GitHub, le refus d’une requête non signée, l’absence de doublon,
-la persistance après arrêt du serveur, puis appelle la CLI Rust avec un
-faux Claude. Un événement GitLab Self-Managed est joué sur le même parcours.
-Avec `--github-pr fichier.json`, le test construit le payload d’ouverture
-à partir d’une vraie réponse REST GitHub, puis le signe et le rejoue
-localement. Cette option ne simule ni ne confirme la connexion du fournisseur
-à ton proxy. Une première livraison envoyée par chaque instance reste à
-vérifier après déploiement.
+Les tests Rust démarrent le relais sur un port local : signature GitHub,
+GitLab signé et token ancien, rejet des requêtes invalides, filtre relecteur,
+déduplication et reprise de la file après arrêt. Le test avec
+`BOTINUUM_RELAY_E2E_CORE` appelle le vrai binaire Botinuum et vérifie que les
+événements reprennent la même session avec un faux Claude, sans facturation.
+Une première livraison réelle de chaque instance reste à vérifier après
+déploiement.
 
 Docs : [GitHub](https://docs.github.com/en/webhooks/using-webhooks/validating-webhook-deliveries)
 · [GitLab](https://docs.gitlab.com/user/project/integrations/webhooks/)
