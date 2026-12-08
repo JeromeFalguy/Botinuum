@@ -224,3 +224,87 @@ fn concurrent_run_is_rejected() {
     failed(a.run().output().unwrap(), "déjà en cours");
     assert!(a.runs().is_empty());
 }
+
+#[test]
+fn codex_uses_the_same_thread_with_refreshed_instructions() {
+    let a = TestBot::new();
+    let dir = a.temp.path().join("codex bot");
+    succeeded(
+        a.command()
+            .args([
+                "bot",
+                "init",
+                "--id",
+                "codex-revue",
+                "--agent",
+                "codex",
+                "--dir",
+            ])
+            .arg(&dir)
+            .output()
+            .unwrap(),
+    );
+    assert!(dir.join("AGENTS.md").exists());
+    assert!(!dir.join("CLAUDE.md").exists());
+    let fixture = a.temp.path().join("codex");
+    fs::write(&fixture, r#"#!/bin/sh
+set -eu
+test "$*" = app-server
+test "$BOTINUUM_BOT" = codex-revue
+test -f AGENTS.md
+id=12345678-9abc-4def-8123-456789abcdef
+while IFS= read -r line; do
+    case "$line" in
+      *'"method":"initialize"'*) echo '{"id":1,"result":{}}' ;;
+      *'"method":"initialized"'*) ;;
+      *'"method":"thread/start"'*)
+        case "$line" in *'"developerInstructions"'*'[Contexte Botinuum]'*) ;; *) exit 91;; esac
+        printf '%s\n' PAPRIKA > "$TEST_OBSERVED.codex-mission"
+        printf '{"id":2,"result":{"thread":{"id":"%s"}}}\n' "$id" ;;
+      *'"method":"thread/resume"'*)
+        case "$line" in *'"threadId":"'"$id"'"'*) ;; *) exit 92;; esac
+        printf '%s\n' CUMIN > "$TEST_OBSERVED.codex-mission"
+        printf '{"id":2,"result":{"thread":{"id":"%s"}}}\n' "$id" ;;
+      *'"method":"turn/start"'*)
+        test -f state.json
+        mission=$(cat "$TEST_OBSERVED.codex-mission")
+        case "$line" in *'[Contexte Botinuum]'*"$mission"*'--bot codex-revue'*'Réveil de test'*) ;; *) exit 94;; esac
+        printf '{"method":"item/completed","params":{"threadId":"%s","turnId":"turn-test","item":{"type":"agentMessage","text":"Réponse Codex simulée"}}}\n' "$id"
+        printf '{"id":3,"result":{"turn":{"id":"turn-test","status":"inProgress"}}}\n'
+        if [ "${TEST_FAILURE:-0}" = 1 ]; then status=failed; else status=completed; fi
+        printf '{"method":"turn/completed","params":{"threadId":"%s","turn":{"id":"turn-test","status":"%s"}}}\n' "$id" "$status" ;;
+      *) exit 93 ;;
+    esac
+done
+"#).unwrap();
+    fs::set_permissions(&fixture, fs::Permissions::from_mode(0o700)).unwrap();
+    let run = || {
+        let mut c = a.command();
+        c.args(["bot", "run", "--dir"])
+            .arg(&dir)
+            .args(["--prompt", "Réveil de test"]);
+        c
+    };
+    fs::write(dir.join("SOUL.md"), "PAPRIKA").unwrap();
+    assert_eq!(
+        succeeded(run().output().unwrap()),
+        "Réponse Codex simulée\n"
+    );
+    let state = fs::read(dir.join("state.json")).unwrap();
+    let state_json: Value = serde_json::from_slice(&state).unwrap();
+    assert_eq!(state_json["agent"], "codex");
+    assert_eq!(
+        state_json["session_id"],
+        "12345678-9abc-4def-8123-456789abcdef"
+    );
+    fs::write(dir.join("SOUL.md"), "CUMIN").unwrap();
+    succeeded(run().output().unwrap());
+    failed(
+        run().env("TEST_FAILURE", "1").output().unwrap(),
+        "Codex a signalé un échec",
+    );
+    assert_eq!(fs::read(dir.join("state.json")).unwrap(), state);
+    let config = dir.join("bot.json");
+    fs::write(config, r#"{"id":"codex-revue","agent":"claude"}"#).unwrap();
+    failed(run().output().unwrap(), "moteur");
+}

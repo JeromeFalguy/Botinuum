@@ -2,7 +2,7 @@
 
 *Tes bots gardent le fil.*
 
-Une petite CLI pour gérer une liste d’items persistante par bot. L’agent choisit quoi ajouter ; Botinuum stocke et affiche la liste. Pas de connexion GitLab, pas de framework, pas de compte, pas de lancement d’agent.
+Une CLI Rust locale pour lancer des bots persistants avec Claude Code ou Codex et gérer leur todo. L’agent choisit quoi ajouter ; Botinuum stocke et affiche la liste. Pas de connexion GitLab, pas de framework d’agents ni de compte Botinuum.
 
 ## Prise en main
 
@@ -36,7 +36,7 @@ botinuum --bot revue reopen 1
 
 ## Donner la CLI à un agent
 
-`botinuum --bot mon-bot context` produit le bloc à injecter dans les instructions de démarrage d’un agent. Le [guide agent](GUIDE-AGENT.md) explique l’intégration et donne les commandes JSON. Le lanceur intégré l’injecte déjà pour Claude Code.
+`botinuum --bot mon-bot context` produit le bloc à injecter dans les instructions de démarrage d’un agent. Le [guide agent](GUIDE-AGENT.md) explique l’intégration et donne les commandes JSON. Le lanceur intégré l’injecte pour Claude Code et Codex.
 
 ## Lancer un bot Claude Code
 
@@ -58,7 +58,47 @@ Le bot travaille dans son propre dossier. `AGENTS.md` porte le socle commun ; `C
 
 `state.json` garde l’identifiant déjà réservé. Si une reprise échoue, elle ne démarre pas une autre conversation en silence. Si Claude échoue avant d’avoir créé sa conversation, l’ID réservé peut être inutilisable : vérifie que la première session existe dans Claude Code ou crée explicitement un nouveau bot de test dans un autre dossier. Le journal `runs/` garde dates, ID et statut, pas les messages ; l’historique de conversation reste chez Claude Code. Les droits et approbations sont ceux de Claude Code : Botinuum n’active pas de contournement des permissions et ses fichiers de consignes ne sont pas un contrôle d’accès.
 
-Pas encore de cron, événements, pré-check, file de réveils ou autre moteur. Un lancement concurrent dans le même dossier est refusé. Exécuter le bot avec un modèle utilise ton accès Claude habituel.
+Pas encore de cron, événements, pré-check ni file de réveils. Un lancement concurrent dans le même dossier est refusé. Exécuter le bot avec un modèle utilise ton accès Claude habituel.
+
+## Lancer un bot Codex
+
+Installe [la CLI Codex](https://learn.chatgpt.com/docs/cli), connecte-la avec `codex login`
+via ton compte ChatGPT et vérifie avec `codex login status`. Pour un test sur
+l’abonnement, utilise une installation configurée pour le fournisseur OpenAI
+par défaut et sans clé API active. Botinuum réutilise la connexion de la CLI ;
+il ne lit, ne déplace ni ne demande de jeton.
+
+Depuis WSL, choisis un dossier inexistant dans ton système de fichiers Linux :
+
+```bash
+mkdir -p "$HOME/bots-botinuum"
+BOT="$HOME/bots-botinuum/revue-codex"
+botinuum bot init --id revue-codex --agent codex --dir "$BOT"
+botinuum --db "$BOT/items.sqlite" bot run --dir "$BOT" --prompt "Retiens le mot LUCIOLE dans cette conversation. Utilise la CLI Botinuum pour créer un item de test avec la clé test-codex. N’accède à aucun dépôt."
+botinuum --db "$BOT/items.sqlite" bot run --dir "$BOT" --prompt "Quel mot t’ai-je demandé de retenir ? Réponds sans utiliser d’outil."
+botinuum --db "$BOT/items.sqlite" --bot revue-codex list --json
+```
+
+Tu dois retrouver LUCIOLE, l’item de test et le même identifiant dans les deux
+journaux de `runs/`. Pour tester l’actualisation de la mission, modifie
+`SOUL.md` entre les deux réveils en demandant à Codex de commencer sa réponse
+par CUMIN. Conserve le même utilisateur et le même `CODEX_HOME` pour retrouver
+l’historique géré par Codex.
+
+Botinuum utilise [Codex App Server](https://learn.chatgpt.com/docs/app-server)
+en JSON-RPC local (stdio, aucun port réseau). À la création, une consigne
+`developerInstructions` indique comment traiter le contexte du réveil. Botinuum
+transmet la mission, la mémoire et la description de la todo dans un bloc
+actualisé à chaque tour, distinct de la demande. Ce bloc n’est pas le prompt
+système : changer `SOUL.md` ne réécrit pas les anciennes instructions ou
+l’historique. Le thread est repris par son ID ; si la reprise échoue, une
+nouvelle session n’est pas créée.
+`AGENTS.md` est chargé directement par Codex. Les réveils Codex ne demandent pas
+d’approbation interactive : le sandbox `workspace-write` autorise les écritures
+dans le dossier du bot sans escalade. Pour permettre au bot de modifier sa todo,
+passe toujours une base située dans ce dossier avec `--db`, comme ci-dessus.
+Pour changer de moteur, crée un autre bot : une session existante n’est pas
+convertible d’un moteur à l’autre.
 
 ## Rétention par bot
 
@@ -72,4 +112,10 @@ La durée est exprimée en jours de 24 h à partir du passage à `done`, pas de 
 
 ## Tests
 
-`cargo test --locked` lance les tests d’intégration de la CLI : état, isolation par bot, persistance, rétention, contexte et écritures concurrentes. Le parcours du lanceur utilise un faux exécutable Claude : deux réveils, soul modifiée, todo accessible et même ID de session. Le comportement du modèle se valide séparément avec l’essai ci-dessus.
+`cargo test --locked` lance les tests d’intégration de la CLI : état, isolation par bot, persistance, rétention, contexte et écritures concurrentes. Le parcours du lanceur utilise un faux exécutable Claude : deux réveils, soul modifiée, todo accessible et même ID de session. Le lanceur Codex est testé avec un faux serveur JSON-RPC (création, reprise, mission actualisée et refus de changer le moteur). Le comportement des modèles se valide séparément avec les essais ci-dessus.
+
+Vérification d’intégration de la v0.3.0 : deux réveils avec le vrai binaire
+Codex CLI 0.120.0 et un serveur de modèle simulé sur `localhost` (sans clé ni
+appel facturé). La requête du deuxième réveil contenait bien l’historique du
+premier, les instructions d’`AGENTS.md` et le nouveau `SOUL.md`. Cela vérifie
+le protocole et la persistance, pas la réponse d’un modèle sur ton abonnement.
