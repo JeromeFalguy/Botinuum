@@ -155,13 +155,15 @@ fonctionne aussi dans un service ou un timer systemd.
 
 **Sur événement :** un script ou service de confiance sur l’hôte appelle
 `bot wake` avec le nom configuré et un ID externe stable. L’ID est traité
-comme une donnée, pas comme une consigne. Rejouer le même ID sur le même
+comme une donnée, pas comme une consigne. `--event-data fichier.json` permet
+de transmettre un petit objet JSON (16 Kio maximum), séparé de la consigne
+et omis des journaux Botinuum. Rejouer le même ID sur le même
 déclencheur renvoie `duplicate` après un succès ou un saut ; après un échec,
 il peut être rejoué. Deux réveils du même bot ne tournent pas simultanément.
 Le service appelant doit réessayer si le verrou est pris : pas de file
 d’attente intégrée ni de garantie « exactement une fois » après un crash.
-Il n’y a pas de serveur HTTP à exposer. Garde le relais privé (par exemple,
-SSH sur ton réseau privé) ; opère avec le même compte qui possède le bot.
+Le cœur n’expose aucun endpoint HTTP. Pour GitHub et GitLab, y compris les
+instances auto-hébergées, voir le [relais HTTP optionnel](relay/README.md).
 
 **Notification de fin :** `bot wake --json` émet un seul résumé sans prompt,
 réponse ni contenu de la todo. Le [script wake-and-notify.sh](examples/wake-and-notify.sh)

@@ -503,3 +503,47 @@ fn discovery_reports_a_locked_bot_and_ignores_unrelated_folders() {
             .any(|b| b["status"] == "running" && b["id"] == "revue")
     );
 }
+
+#[test]
+fn event_data_is_delimited_and_never_added_to_run_reports() {
+    let a = TestBot::new();
+    fs::write(
+        a.bot.join("bot.json"),
+        r#"{
+      "id":"revue", "agent":"claude",
+      "triggers":{"pr":{"type":"event","prompt":"Prépare une relecture"}}
+    }"#,
+    )
+    .unwrap();
+    let data = a.temp.path().join("event.json");
+    fs::write(
+        &data,
+        r#"{"number":42,"url":"https://git.example.test/org/repo/pull/42"}"#,
+    )
+    .unwrap();
+    let run = || {
+        let mut c = a.command();
+        c.args(["bot", "wake", "--dir"])
+            .arg(&a.bot)
+            .args(["--trigger", "pr", "--event-id", "gh-42", "--event-data"])
+            .arg(&data)
+            .arg("--json");
+        c
+    };
+    fs::write(&data, "[42]").unwrap();
+    failed(run().output().unwrap(), "objet JSON");
+    assert!(a.runs().is_empty());
+    fs::write(
+        &data,
+        r#"{"number":42,"url":"https://git.example.test/org/repo/pull/42"}"#,
+    )
+    .unwrap();
+    let out = succeeded(run().output().unwrap());
+    assert!(!out.contains("git.example.test"));
+    assert!(a.observed("input").contains("Données de l’événement"));
+    assert!(
+        a.observed("input")
+            .contains("git.example.test/org/repo/pull/42")
+    );
+    assert!(!a.runs()[0].to_string().contains("git.example.test"));
+}

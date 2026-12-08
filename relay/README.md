@@ -1,0 +1,128 @@
+# Relais webhooks GitHub / GitLab
+
+`GitHub ou GitLab → endpoint HTTPS → relais local → file SQLite → botinuum bot wake`
+
+Le cœur Botinuum reste en Rust et sans serveur HTTP. Le relais utilise
+Python **3.10+** et SQLite, sans paquet Python tiers. Il fonctionne
+sous Linux et WSL. Il ne consulte pas l’API du fournisseur et n’a besoin
+d’aucun jeton API. Il prend en charge les PR GitHub (y compris Enterprise
+Server) et les MR GitLab (SaaS ou Self-Managed). Les push isolés, issues et
+commentaires ne sont pas pris en charge.
+
+## Préparer le bot et la route
+
+1. Installer Botinuum 0.5.0+ (`cargo install --path . --locked` dans le dépôt),
+   puis créer et authentifier un bot Claude ou Codex comme décrit dans le
+   [README principal](../README.md). Ajouter un déclencheur du type `event`
+   dans son `bot.json`. Exemple :
+
+   ```json
+   {
+     "id": "revue-github",
+     "agent": "codex",
+     "triggers": {
+       "pr": {
+         "type": "event",
+         "prompt": "Prépare une relecture de cette PR et note les points dans ma todo. Ne publie rien."
+       }
+     }
+   }
+   ```
+
+2. Copier [config.example.json](config.example.json) hors des dossiers des bots.
+   Ne garder que les routes utiles. Remplacer les chemins absolus, le dépôt
+   et le nom du déclencheur. `instance` est l’URL web publique du fournisseur
+   (schéma, hôte, port si nécessaire, et éventuel préfixe d’installation).
+   Par exemple `https://git.entreprise.net:8443/gitlab` ou
+   `https://github.entreprise.net`. Ce n’est ni l’URL API ni celle du relais.
+   Le relais n’utilise jamais un hôte ou un chemin fourni par la requête pour
+   joindre un service ou sélectionner un bot.
+3. Définir un secret **distinct** par route dans l’environnement du processus
+   `serve`. Ne pas mettre les secrets dans le dépôt, le dossier du bot ou
+   dans la ligne de commande. Pour GitHub, configurer le même secret dans le
+   webhook et choisir `application/json` / **Pull requests**.
+   Pour GitLab choisir **Merge request events** et le secret dans **Secret
+   token** (`gitlab-token`, compatible avec les versions plus anciennes).
+   Si l’instance propose **Signing token**, préférer `gitlab-signing` et
+   la clé `whsec_…`. Ce mode n’accepte pas le token historique à la place
+   d’une signature. Garder la vérification TLS activée.
+
+| Fournisseur | Actions de route disponibles |
+| --- | --- |
+| GitHub | `opened`, `reopened`, `ready_for_review`, `review_requested`, `synchronize`, `closed` |
+| GitLab | `open`, `reopen`, `update`, `close`, `merge`, `approval`, `unapproval`, `approved`, `unapproved` |
+
+Option `reviewerId` : ID numérique de l’utilisateur **sur l’instance
+concernée**. Sur GitHub, utiliser `["review_requested"]` pour filtrer les
+demandes individuelles. Sur GitLab, utiliser `["open","update"]` pour filtrer
+les MR qui incluent déjà ce relecteur à l’ouverture ou celles où il vient
+d’être ajouté. Un push ou une modification qui ne change pas cette attribution
+ne réveille pas le bot avec ce filtre. Les demandes d’équipe ne sont pas
+filtrées comme des demandes individuelles.
+
+## Lancer le relais
+
+Dans deux processus, avec le même fichier JSON. Le worker tourne avec le
+compte Linux qui possède les bots et la session authentifiée Codex/Claude.
+Il n’a pas besoin des secrets webhook. Pour la todo déjà configurée dans
+un autre chemin, indiquer `botDb` dans la route.
+
+```bash
+python3 relay/relay.py --config "$HOME/botinuum-relay.json" serve --port 8484
+python3 relay/relay.py --config "$HOME/botinuum-relay.json" worker --watch
+```
+
+Le serveur n’écoute que sur **127.0.0.1**. Créer sur un proxy HTTPS existant
+une route qui transfère les POST et leurs en-têtes sans réécrire le corps :
+`https://adresse-du-relais/hooks/<nom-de-route>` vers
+`http://127.0.0.1:8484/hooks/<nom-de-route>`. Fixer une limite de corps
+et un débit raisonnables au proxy, laisser le buffering des requêtes activé.
+Ne pas exposer directement le serveur Python. Si GitLab/GitHub auto-hébergé
+peut joindre le proxy sur le LAN/VPN, aucun port public n’est nécessaire.
+Pour GitHub.com le proxy doit être joignable par GitHub ; les routes privées
+du LAN ne le sont pas. Aucune exposition ni installation n’est automatique.
+
+La réception répond vite : `202 queued` après écriture du résumé dans la
+file. `200 ignored` signifie que l’événement ne correspond pas à la route
+(y compris un ping GitHub) ; `200 duplicate` qu’il a déjà été mis en file.
+Le worker fait jusqu’à cinq tentatives espacées et rapporte son état sans
+journaliser les payloads d’origine. Un statut `done` indique que Botinuum a
+accepté le réveil ; un pré-check peut l’avoir ignoré volontairement. En cas
+de crash, Botinuum déduplique encore le réveil par ID. Ce n’est pas une
+garantie « exactement une fois » si le modèle a agi avant un crash. La file
+est locale, plafonnée à 1 000 réveils en attente. Un worker par fichier
+SQLite ; pas de purge automatique des entrées ou des échecs.
+
+```bash
+python3 relay/relay.py --config "$HOME/botinuum-relay.json" status
+botinuum bot history --dir "$HOME/bots/revue-github" --json
+```
+
+Le bot ne reçoit que fournisseur, dépôt, action, numéro et URL validée.
+Le titre, les commentaires et la description restent hors du prompt. Un
+fichier de consignes ne limite pas les permissions : privilégier un bot
+isolé et des accès en lecture seule. Garder le relais, ses secrets et sa
+file hors des dossiers modifiables par les bots.
+
+## Vérification
+
+```bash
+cargo test --locked
+cargo build --locked
+python3 -m unittest discover -s relay -p 'test_*.py'
+python3 relay/smoke.py target/debug/botinuum
+```
+
+Le smoke test envoie un POST à la vraie interface HTTP locale, vérifie
+la signature GitHub, le refus d’une requête non signée, l’absence de doublon,
+la persistance après arrêt du serveur, puis appelle la CLI Rust avec un
+faux Claude. Un événement GitLab Self-Managed est joué sur le même parcours.
+Avec `--github-pr fichier.json`, le test construit le payload d’ouverture
+à partir d’une vraie réponse REST GitHub, puis le signe et le rejoue
+localement. Cette option ne simule ni ne confirme la connexion du fournisseur
+à ton proxy. Une première livraison envoyée par chaque instance reste à
+vérifier après déploiement.
+
+Docs : [GitHub](https://docs.github.com/en/webhooks/using-webhooks/validating-webhook-deliveries)
+· [GitLab](https://docs.gitlab.com/user/project/integrations/webhooks/)
+· [événements GitLab](https://docs.gitlab.com/user/project/integrations/webhook_events/#merge-request-events).

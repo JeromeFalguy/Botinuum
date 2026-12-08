@@ -1,0 +1,27 @@
+{
+  "botinuum": "/home/moi/.cargo/bin/botinuum",
+  "spool": "/home/moi/.local/state/botinuum-relay/queue.sqlite",
+  "routes": {
+    "github-revue": {
+      "provider": "github",
+      "instance": "https://github.com",
+      "repository": "mon-compte/mon-depot",
+      "actions": ["opened", "ready_for_review"],
+      "auth": "github-hmac",
+      "secretEnv": "BOTINUUM_GITHUB_SECRET",
+      "botDir": "/home/moi/bots/revue-github",
+      "trigger": "pr"
+    },
+    "gitlab-revue": {
+      "provider": "gitlab",
+      "instance": "https://gitlab.example.net/gitlab",
+      "repository": "groupe/sous-groupe/projet",
+      "actions": ["open", "update"],
+      "reviewerId": 1234,
+      "auth": "gitlab-token",
+      "secretEnv": "BOTINUUM_GITLAB_SECRET",
+      "botDir": "/home/moi/bots/revue-gitlab",
+      "trigger": "mr"
+    }
+  }
+}
