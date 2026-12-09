@@ -1,0 +1,64 @@
+{
+  "botinuum": "/home/moi/.cargo/bin/botinuum",
+  "spool": "/home/moi/.local/state/botinuum-relay/queue.sqlite",
+  "routes": {
+    "github-depot": {
+      "provider": "github",
+      "kind": "issue",
+      "instance": "https://github.com",
+      "repository": "organisation/depot",
+      "actions": [
+        "opened",
+        "reopened"
+      ],
+      "auth": "github-hmac",
+      "secretEnv": "BOTINUUM_GITHUB_ISSUE_DEPOT_SECRET",
+      "botDir": "/home/moi/bots/github-depot",
+      "trigger": "issue-depot"
+    },
+    "github-assignee": {
+      "provider": "github",
+      "kind": "issue",
+      "instance": "https://github.com",
+      "repository": "organisation/depot",
+      "actions": [
+        "assigned",
+        "opened"
+      ],
+      "auth": "github-hmac",
+      "secretEnv": "BOTINUUM_GITHUB_ISSUE_ASSIGNEE_SECRET",
+      "botDir": "/home/moi/bots/github-assignee",
+      "trigger": "issue-assignee",
+      "assigneeId": 1234
+    },
+    "gitlab-depot": {
+      "provider": "gitlab",
+      "kind": "issue",
+      "instance": "https://git.example.net/gitlab",
+      "repository": "groupe/sous-groupe/projet",
+      "actions": [
+        "open",
+        "reopen"
+      ],
+      "auth": "gitlab-token",
+      "secretEnv": "BOTINUUM_GITLAB_ISSUE_DEPOT_SECRET",
+      "botDir": "/home/moi/bots/gitlab-depot",
+      "trigger": "issue-depot"
+    },
+    "gitlab-assignee": {
+      "provider": "gitlab",
+      "kind": "issue",
+      "instance": "https://git.example.net/gitlab",
+      "repository": "groupe/sous-groupe/projet",
+      "actions": [
+        "open",
+        "update"
+      ],
+      "auth": "gitlab-token",
+      "secretEnv": "BOTINUUM_GITLAB_ISSUE_ASSIGNEE_SECRET",
+      "botDir": "/home/moi/bots/gitlab-assignee",
+      "trigger": "issue-assignee",
+      "assigneeId": 1234
+    }
+  }
+}

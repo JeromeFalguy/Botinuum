@@ -129,6 +129,16 @@ printf '{"type":"result","is_error":false,"session_id":"%s","result":"Simulation
                 "repository":"group/sub/repo", "actions":["update"], "reviewerId":42,
                 "auth":"gitlab-signing", "secretEnv":"RELAY_TEST_GL", "botDir":bot, "trigger":"review"
             },
+            "issues-gh": {
+                "provider":"github", "kind":"issue", "instance":"https://git.example.test:8443",
+                "repository":"Team/Repo", "actions":["opened"], "auth":"github-hmac",
+                "secretEnv":"RELAY_TEST_GH", "botDir":bot, "trigger":"review"
+            },
+            "issues-gl": {
+                "provider":"gitlab", "kind":"issue", "instance":"https://git.example.test/git",
+                "repository":"group/sub/repo", "actions":["update"], "assigneeId":42,
+                "auth":"gitlab-signing", "secretEnv":"RELAY_TEST_GL", "botDir":bot, "trigger":"review"
+            },
             "old": {
                 "provider":"gitlab", "instance":"https://gitlab.com",
                 "repository":"group/repo", "actions":["open"], "auth":"gitlab-token",
@@ -211,16 +221,16 @@ printf '{"type":"result","is_error":false,"session_id":"%s","result":"Simulation
         .duration_since(UNIX_EPOCH)
         .unwrap()
         .as_secs();
-    let gitlab = |id: &str, now: u64, body: &[u8]| {
+    let gitlab = |route: &str, event: &str, id: &str, now: u64, body: &[u8]| {
         let stamp = now.to_string();
         let mut signed = format!("{id}.{stamp}.").into_bytes();
         signed.extend(body);
         let sig = format!("v1,{}", STANDARD.encode(sign(&gl_key, &signed)));
         post(
             port,
-            "gl",
+            route,
             &[
-                ("X-Gitlab-Event", "Merge Request Hook"),
+                ("X-Gitlab-Event", event),
                 ("webhook-id", id),
                 ("webhook-timestamp", &stamp),
                 ("webhook-signature", &sig),
@@ -228,10 +238,19 @@ printf '{"type":"result","is_error":false,"session_id":"%s","result":"Simulation
             body,
         )
     };
-    assert_eq!(gitlab("old", now - 600, body), (401, "rejected".into()));
-    assert_eq!(gitlab("new", now, body), (202, "queued".into()));
+    assert_eq!(
+        gitlab("gl", "Merge Request Hook", "old", now - 600, body),
+        (401, "rejected".into())
+    );
+    assert_eq!(
+        gitlab("gl", "Merge Request Hook", "new", now, body),
+        (202, "queued".into())
+    );
     let unrelated = br#"{"project":{"path_with_namespace":"group/sub/repo"},"object_kind":"merge_request","object_attributes":{"iid":8,"action":"update","url":"https://git.example.test/git/group/sub/repo/-/merge_requests/8"},"changes":{"reviewer_ids":{"previous":[42],"current":[42,99]}}}"#;
-    assert_eq!(gitlab("unrelated", now, unrelated), (200, "ignored".into()));
+    assert_eq!(
+        gitlab("gl", "Merge Request Hook", "unrelated", now, unrelated),
+        (200, "ignored".into())
+    );
     let legacy = br#"{"project":{"path_with_namespace":"group/repo"},"object_kind":"merge_request","object_attributes":{"iid":9,"action":"open","url":"https://gitlab.com/group/repo/-/merge_requests/9"}}"#;
     assert_eq!(
         post(
@@ -245,6 +264,43 @@ printf '{"type":"result","is_error":false,"session_id":"%s","result":"Simulation
         ),
         (202, "queued".into())
     );
+    let opened = br#"{"repository":{"full_name":"Team/Repo"},"action":"opened","issue":{"number":19,"html_url":"https://git.example.test:8443/Team/Repo/issues/19","body":"A NE PAS COPIER"}}"#;
+    let sig = format!("sha256={}", hex(&sign(b"secret", opened)));
+    assert_eq!(
+        post(
+            port,
+            "issues-gh",
+            &[
+                ("X-GitHub-Event", "issues"),
+                common[1],
+                ("X-Hub-Signature-256", &sig)
+            ],
+            opened
+        ),
+        (202, "queued".into())
+    );
+    assert_eq!(
+        post(
+            port,
+            "gh",
+            &[
+                ("X-GitHub-Event", "issues"),
+                common[1],
+                ("X-Hub-Signature-256", &sig)
+            ],
+            opened
+        ),
+        (200, "ignored".into())
+    );
+    let assigned = br#"{"project":{"path_with_namespace":"group/sub/repo"},"object_kind":"issue","object_attributes":{"iid":22,"action":"update","url":"https://git.example.test/git/group/sub/repo/-/issues/22"},"changes":{"assignee_ids":{"previous":[],"current":[42]}}}"#;
+    assert_eq!(
+        gitlab("issues-gl", "Issue Hook", "issue", now, assigned),
+        (202, "queued".into())
+    );
+    assert_eq!(
+        gitlab("issues-gl", "Issue Hook", "issue", now, assigned),
+        (200, "duplicate".into())
+    );
     drop(server);
     let status = |expected| {
         let o = cli(&config).arg("status").output().unwrap();
@@ -254,8 +310,8 @@ printf '{"type":"result","is_error":false,"session_id":"%s","result":"Simulation
             expected
         );
     };
-    status(json!({"pending":3}));
-    for _ in 0..3 {
+    status(json!({"pending":5}));
+    for _ in 0..5 {
         let o = cli(&config)
             .arg("worker")
             .env("RELAY_TEST_SEEN", &seen)
@@ -267,12 +323,14 @@ printf '{"type":"result","is_error":false,"session_id":"%s","result":"Simulation
             .unwrap();
         assert!(o.status.success(), "{:?}", o);
     }
-    status(json!({"done":3}));
+    status(json!({"done":5}));
     let payloads = fs::read_to_string(seen).unwrap();
     assert!(
         payloads.contains("pull/7")
             && payloads.contains("merge_requests/8")
             && payloads.contains("merge_requests/9")
+            && payloads.contains("issues/19")
+            && payloads.contains("issues/22")
     );
     assert!(!payloads.contains("A NE PAS COPIER"));
     if core.is_some() {
@@ -280,7 +338,7 @@ printf '{"type":"result","is_error":false,"session_id":"%s","result":"Simulation
             .unwrap()
             .map(|entry| serde_json::from_slice(&fs::read(entry.unwrap().path()).unwrap()).unwrap())
             .collect();
-        assert_eq!(runs.len(), 3);
+        assert_eq!(runs.len(), 5);
         assert!(
             runs.iter()
                 .all(|run| run["session_id"] == runs[0]["session_id"]

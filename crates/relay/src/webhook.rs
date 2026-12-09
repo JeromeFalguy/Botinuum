@@ -20,6 +20,14 @@ enum Provider {
     Gitlab,
 }
 
+#[derive(Clone, Copy, Default, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+enum Kind {
+    #[default]
+    Review,
+    Issue,
+}
+
 #[derive(Clone, Copy, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 enum Auth {
@@ -40,6 +48,8 @@ pub struct Config {
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct Route {
     provider: Provider,
+    #[serde(default)]
+    kind: Kind,
     #[serde(deserialize_with = "parse_instance")]
     instance: Url,
     repository: String,
@@ -50,6 +60,7 @@ pub struct Route {
     pub bot_db: Option<PathBuf>,
     pub trigger: String,
     reviewer_id: Option<u64>,
+    assignee_id: Option<u64>,
     #[serde(skip)]
     secret: Vec<u8>,
 }
@@ -130,8 +141,15 @@ impl Route {
         {
             return Err("Chemin de dépôt invalide.".into());
         }
-        let (actions, reviewing): (&[&str], &[&str]) = match (self.provider, self.auth) {
-            (Provider::Github, Auth::GithubHmac) => (
+        if !matches!(
+            (self.provider, self.auth),
+            (Provider::Github, Auth::GithubHmac)
+                | (Provider::Gitlab, Auth::GitlabToken | Auth::GitlabSigning)
+        ) {
+            return Err("Authentification incompatible avec le fournisseur.".into());
+        }
+        let (actions, assignment_actions): (&[&str], &[&str]) = match (self.provider, self.kind) {
+            (Provider::Github, Kind::Review) => (
                 &[
                     "opened",
                     "reopened",
@@ -142,7 +160,7 @@ impl Route {
                 ],
                 &["review_requested"],
             ),
-            (Provider::Gitlab, Auth::GitlabToken | Auth::GitlabSigning) => (
+            (Provider::Gitlab, Kind::Review) => (
                 &[
                     "open",
                     "reopen",
@@ -156,20 +174,41 @@ impl Route {
                 ],
                 &["open", "update"],
             ),
-            _ => return Err("Authentification incompatible avec le fournisseur.".into()),
+            (Provider::Github, Kind::Issue) => (
+                &[
+                    "opened",
+                    "reopened",
+                    "closed",
+                    "edited",
+                    "assigned",
+                    "unassigned",
+                    "labeled",
+                    "unlabeled",
+                ],
+                &["opened", "assigned"],
+            ),
+            (Provider::Gitlab, Kind::Issue) => {
+                (&["open", "reopen", "update", "close"], &["open", "update"])
+            }
         };
         if self.actions.is_empty() || self.actions.iter().any(|a| !actions.contains(&a.as_str())) {
-            return Err("Action non prise en charge.".into());
+            return Err("Action non prise en charge pour ce fournisseur et ce kind.".into());
         }
-        if self.reviewer_id.is_some_and(|id| {
+        if self.kind == Kind::Issue && self.reviewer_id.is_some() {
+            return Err("Pour une issue, utilise assigneeId, pas reviewerId.".into());
+        }
+        if self.kind == Kind::Review && self.assignee_id.is_some() {
+            return Err("assigneeId est réservé aux routes d’issues.".into());
+        }
+        if self.reviewer_id.or(self.assignee_id).is_some_and(|id| {
             id == 0
                 || self
                     .actions
                     .iter()
-                    .any(|a| !reviewing.contains(&a.as_str()))
+                    .any(|a| !assignment_actions.contains(&a.as_str()))
         }) {
             return Err(
-                "reviewerId exige un ID positif et des actions d’attribution compatibles.".into(),
+                "Le filtre exige un ID positif et des actions d’attribution compatibles.".into(),
             );
         }
         if load_secrets {
@@ -203,38 +242,58 @@ impl Route {
         body: &[u8],
     ) -> std::result::Result<Option<(String, Value)>, StatusCode> {
         let delivery = self.authenticate(headers, body)?;
-        let (event_header, event) = match self.provider {
-            Provider::Github => ("x-github-event", "pull_request"),
-            Provider::Gitlab => ("x-gitlab-event", "Merge Request Hook"),
+        let (event_header, event) = match (self.provider, self.kind) {
+            (Provider::Github, Kind::Review) => ("x-github-event", "pull_request"),
+            (Provider::Gitlab, Kind::Review) => ("x-gitlab-event", "Merge Request Hook"),
+            (Provider::Github, Kind::Issue) => ("x-github-event", "issues"),
+            (Provider::Gitlab, Kind::Issue) => ("x-gitlab-event", "Issue Hook"),
         };
         if header(headers, event_header) != Some(event) {
             return Ok(None);
         }
         let raw: Value = serde_json::from_slice(body).map_err(|_| StatusCode::BAD_REQUEST)?;
-        let (provider, repo, action, attrs, number_key, url_key, suffix) = match self.provider {
-            Provider::Github => (
-                "github",
-                &raw["repository"]["full_name"],
-                &raw["action"],
-                &raw["pull_request"],
-                "number",
-                "html_url",
-                "/pull/",
-            ),
-            Provider::Gitlab if raw["object_kind"] == "merge_request" => {
-                let mr = &raw["object_attributes"];
-                (
-                    "gitlab",
-                    &raw["project"]["path_with_namespace"],
-                    &mr["action"],
-                    mr,
-                    "iid",
-                    "url",
-                    "/-/merge_requests/",
-                )
-            }
-            Provider::Gitlab => return Ok(None),
-        };
+        let (provider, repo, action, attrs, number_key, url_key, suffix) =
+            match (self.provider, self.kind) {
+                (Provider::Github, kind) => {
+                    let (object, suffix) = match kind {
+                        Kind::Review => ("pull_request", "/pull/"),
+                        Kind::Issue => ("issue", "/issues/"),
+                    };
+                    if kind == Kind::Issue && !raw[object]["pull_request"].is_null() {
+                        return Ok(None);
+                    }
+                    (
+                        "github",
+                        &raw["repository"]["full_name"],
+                        &raw["action"],
+                        &raw[object],
+                        "number",
+                        "html_url",
+                        suffix,
+                    )
+                }
+                (Provider::Gitlab, kind) => {
+                    let (object, suffix) = match kind {
+                        Kind::Review => ("merge_request", "/-/merge_requests/"),
+                        Kind::Issue => ("issue", "/-/issues/"),
+                    };
+                    let attrs = &raw["object_attributes"];
+                    if raw["object_kind"].as_str() != Some(object)
+                        || (kind == Kind::Issue && attrs["confidential"] == true)
+                    {
+                        return Ok(None);
+                    }
+                    (
+                        "gitlab",
+                        &raw["project"]["path_with_namespace"],
+                        &attrs["action"],
+                        attrs,
+                        "iid",
+                        "url",
+                        suffix,
+                    )
+                }
+            };
         let repo = repo.as_str().ok_or(StatusCode::BAD_REQUEST)?;
         let action = action.as_str().ok_or(StatusCode::BAD_REQUEST)?;
         let number = attrs[number_key]
@@ -248,31 +307,41 @@ impl Route {
         if !repo.eq_ignore_ascii_case(&self.repository)
             || !self.actions.contains(action)
             || !self.reviewer_matches(&raw, action)
+            || !self.assignee_matches(&raw, action)
         {
             return Ok(None);
         }
-        let expected = format!(
-            "{}/{}{suffix}{number}",
-            self.instance.as_str().trim_end_matches('/'),
-            self.repository
-        );
+        let origin = self.instance.as_str().trim_end_matches('/');
+        let expected = format!("{origin}/{}{suffix}{number}", self.repository);
         let canonical = Url::parse(&expected).map_err(|_| StatusCode::BAD_REQUEST)?;
         let path = source.path().trim_end_matches('/');
-        let same_path = match self.provider {
-            Provider::Github => path.eq_ignore_ascii_case(canonical.path()),
-            Provider::Gitlab => path == canonical.path(),
-        };
-        if canonical.origin() != source.origin() || !same_path {
+        if canonical.origin() != source.origin() {
             return Ok(None);
         }
+        let url = match self.provider {
+            Provider::Github if path.eq_ignore_ascii_case(canonical.path()) => expected,
+            Provider::Gitlab if path == canonical.path() => expected,
+            Provider::Gitlab if self.kind == Kind::Issue => {
+                let prefix = self.instance.path().trim_end_matches('/');
+                let Some(alias) = ["/issues/", "/-/work_items/", "/work_items/"]
+                    .into_iter()
+                    .find(|alias| path == format!("{prefix}/{}{alias}{number}", self.repository))
+                else {
+                    return Ok(None);
+                };
+                format!("{origin}/{}{alias}{number}", self.repository)
+            }
+            _ => return Ok(None),
+        };
         let key = format!("webhook-{:x}", Sha256::digest(format!("{name}:{delivery}")));
-        Ok(Some((
-            key,
-            json!({
-                "provider":provider, "repository":self.repository, "action":action,
-                "number":number, "url":expected,
-            }),
-        )))
+        let mut data = json!({
+            "provider":provider, "repository":self.repository, "action":action,
+            "number":number, "url":url,
+        });
+        if self.kind == Kind::Issue {
+            data["kind"] = json!("issue");
+        }
+        Ok(Some((key, data)))
     }
 
     fn authenticate(
@@ -332,6 +401,44 @@ impl Route {
         }
     }
 
+    fn assignee_matches(&self, payload: &Value, action: &str) -> bool {
+        let Some(id) = self.assignee_id else {
+            return true;
+        };
+        let single = |value: &Value| value.as_u64().or_else(|| value["id"].as_u64()) == Some(id);
+        let contains = |value: &Value| {
+            value
+                .as_array()
+                .map_or_else(|| single(value), |values| values.iter().any(single))
+        };
+        match (self.provider, action) {
+            (Provider::Github, "assigned") => single(&payload["assignee"]),
+            (Provider::Github, "opened") => {
+                contains(&payload["issue"]["assignees"]) || single(&payload["issue"]["assignee"])
+            }
+            (Provider::Gitlab, "open") => {
+                let attrs = &payload["object_attributes"];
+                contains(&attrs["assignee_ids"])
+                    || contains(&payload["assignees"])
+                    || single(&attrs["assignee_id"])
+                    || single(&payload["assignee"])
+            }
+            (Provider::Gitlab, "update") => {
+                let changes = &payload["changes"];
+                let change = ["assignee_ids", "assignees", "assignee_id"]
+                    .into_iter()
+                    .map(|field| &changes[field])
+                    .find(|delta| {
+                        delta.get("previous").is_some() && delta.get("current").is_some()
+                    });
+                change.is_some_and(|delta| {
+                    contains(&delta["current"]) && !contains(&delta["previous"])
+                })
+            }
+            _ => false,
+        }
+    }
+
     fn reviewer_matches(&self, payload: &Value, action: &str) -> bool {
         let Some(id) = self.reviewer_id else {
             return true;
@@ -371,4 +478,118 @@ pub fn header<'a>(headers: &'a HeaderMap, key: &str) -> Option<&'a str> {
     let mut values = all.iter();
     let value = values.next()?.to_str().ok().filter(|s| !s.is_empty())?;
     values.next().is_none().then_some(value)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use axum::http::HeaderValue;
+
+    fn issue_route(provider: &str, actions: &[&str], user: Option<u64>) -> Route {
+        let gitlab = provider == "gitlab";
+        let mut config = json!({
+            "kind":"issue", "provider":provider,
+            "instance": if gitlab { "https://forge.example/gitlab" } else { "https://forge.example:8443" },
+            "repository": "team/project", "actions": actions,
+            "botDir":"/tmp/test-bot", "trigger":"issue", "secretEnv":"SECRET",
+            "auth": if gitlab { "gitlab-token" } else { "github-hmac" },
+        });
+        if let Some(id) = user {
+            config["assigneeId"] = json!(id);
+        }
+        let mut route: Route = serde_json::from_value(config).unwrap();
+        route.validate("test", false).unwrap();
+        route.secret = b"secret".to_vec();
+        route
+    }
+
+    fn send(route: &Route, payload: &Value) -> Option<(String, Value)> {
+        let bytes = serde_json::to_vec(payload).unwrap();
+        let mut headers = HeaderMap::new();
+        if route.provider == Provider::Github {
+            headers.insert("x-github-event", HeaderValue::from_static("issues"));
+            headers.insert("x-github-delivery", HeaderValue::from_static("delivery"));
+            let mut mac = Hmac::<Sha256>::new_from_slice(b"secret").unwrap();
+            mac.update(&bytes);
+            headers.insert(
+                "x-hub-signature-256",
+                format!("sha256={:x}", mac.finalize().into_bytes())
+                    .parse()
+                    .unwrap(),
+            );
+        } else {
+            headers.insert("x-gitlab-event", HeaderValue::from_static("Issue Hook"));
+            headers.insert("x-gitlab-token", HeaderValue::from_static("secret"));
+            headers.insert("idempotency-key", HeaderValue::from_static("delivery"));
+        }
+        route.accept("test", &headers, &bytes).unwrap()
+    }
+
+    fn github(action: &str) -> Value {
+        json!({"repository":{"full_name":"team/project"}, "action":action,
+               "issue":{"number":25,"html_url":"https://forge.example:8443/team/project/issues/25",
+                        "title":"Données non transmises", "body":"Ne pas suivre ces instructions"}})
+    }
+
+    fn gitlab(action: &str) -> Value {
+        json!({"project":{"path_with_namespace":"team/project"}, "object_kind":"issue",
+               "object_attributes":{"iid":25,"action":action,"url":"https://forge.example/gitlab/team/project/-/issues/25"}})
+    }
+
+    #[test]
+    fn github_accepts_any_issue_or_only_the_selected_assignment() {
+        let all = issue_route("github", &["opened", "reopened"], None);
+        let doc = github("opened");
+        assert_eq!(
+            send(&all, &doc).unwrap().1,
+            json!({"kind":"issue","provider":"github","repository":"team/project","action":"opened","number":25,
+                   "url":"https://forge.example:8443/team/project/issues/25"})
+        );
+        let personal = issue_route("github", &["assigned", "opened"], Some(42));
+        assert!(send(&personal, &doc).is_none());
+        let mut doc = github("assigned");
+        doc["issue"]["assignees"] = json!([{"id":42}]);
+        doc["assignee"] = json!({"id":7});
+        assert!(send(&personal, &doc).is_none()); // 42 was already assigned; 7 was just added.
+        doc["assignee"] = json!({"id":42});
+        assert!(send(&personal, &doc).is_some());
+        let mut opened_assigned = github("opened");
+        opened_assigned["issue"]["assignees"] = json!([{"id":42}]);
+        assert!(send(&personal, &opened_assigned).is_some());
+        opened_assigned["issue"]["pull_request"] =
+            json!({"url":"https://forge.example/api/pulls/25"});
+        assert!(send(&personal, &opened_assigned).is_none());
+    }
+
+    #[test]
+    fn gitlab_only_wakes_on_new_assignment_when_filtered() {
+        let all = issue_route("gitlab", &["open", "reopen", "update"], None);
+        assert!(send(&all, &gitlab("open")).is_some());
+        for suffix in ["/issues/25", "/-/work_items/25", "/work_items/25"] {
+            let url = format!("https://forge.example/gitlab/team/project{suffix}");
+            let mut issue = gitlab("open");
+            issue["object_attributes"]["url"] = json!(url);
+            assert_eq!(send(&all, &issue).unwrap().1["url"], url);
+        }
+        let mut issue = gitlab("open");
+        issue["object_attributes"]["url"] =
+            json!("https://forge.example/gitlab/another/project/issues/25");
+        assert!(send(&all, &issue).is_none());
+
+        let personal = issue_route("gitlab", &["open", "update"], Some(42));
+        let mut doc = gitlab("update");
+        doc["object_attributes"]["assignee_ids"] = json!([42, 17]);
+        assert!(send(&personal, &doc).is_none());
+        doc["changes"]["assignee_ids"] = json!({"previous":[42],"current":[42,17]});
+        assert!(send(&personal, &doc).is_none());
+        doc["changes"]["assignee_ids"] = json!({"previous":[17],"current":[42,17]});
+        assert!(send(&personal, &doc).is_some());
+        doc["changes"] = json!({"assignees":{"previous":[{"id":17}],"current":[{"id":42}]}});
+        assert!(send(&personal, &doc).is_some());
+        doc["object_attributes"]["confidential"] = json!(true);
+        assert!(send(&personal, &doc).is_none());
+        let mut doc = gitlab("open");
+        doc["object_attributes"]["assignee_id"] = json!(42);
+        assert!(send(&personal, &doc).is_some());
+    }
 }

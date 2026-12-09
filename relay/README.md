@@ -6,8 +6,8 @@ Le cœur Botinuum reste sans serveur HTTP. Le relais est un **binaire Rust
 optionnel**, `botinuum-relay`, dans le même workspace Cargo. Il fonctionne
 sous Linux et WSL, sans Python ni serveur SQLite externe. Il n’a pas besoin
 de jeton API. Il prend en charge les PR GitHub (y compris Enterprise Server)
-et les MR GitLab (SaaS ou Self-Managed). Les push isolés, issues et
-commentaires ne sont pas pris en charge.
+et les MR GitLab (SaaS ou Self-Managed), ainsi que les issues des deux
+fournisseurs. Les push isolés et commentaires ne sont pas pris en charge.
 
 Depuis le dépôt :
 
@@ -71,6 +71,41 @@ d’être ajouté. Un push ou une modification qui ne change pas cette attributi
 ne réveille pas le bot avec ce filtre. Les demandes d’équipe ne sont pas
 filtrées comme des demandes individuelles.
 
+## Issues : par dépôt ou par assignation
+
+Le relais **0.2.0+** accepte les routes `"kind": "issue"`. Sans champ
+`kind`, une route continue de traiter les PR/MR. Configure le webhook du
+dépôt avec **Issues** sur GitHub ou **Work item events** (ou **Issues events**
+selon la version) sur GitLab. Il faut configurer une URL de webhook par route,
+avec son propre secret. Les fournisseurs **envoient** les événements : aucun
+polling de leur API. Le worker ne surveille que la file locale SQLite.
+
+| Route `kind: issue` | GitHub | GitLab |
+| --- | --- | --- |
+| Toutes les issues du dépôt, à l’ouverture ou à la réouverture | `actions: ["opened","reopened"]` | `actions: ["open","reopen"]` |
+| Seulement les issues nouvellement assignées à un utilisateur | `actions: ["assigned","opened"]` + `assigneeId` | `actions: ["open","update"]` + `assigneeId` |
+
+`assigneeId` est l’ID numérique de l’utilisateur **sur l’instance de la
+route**. Avec le filtre, une issue créée déjà assignée peut déclencher le
+bot. Sur GitLab, une simple édition d’une issue qui était déjà assignée ne
+suffit pas : le webhook doit indiquer que l’utilisateur vient d’être ajouté.
+Pour une route non filtrée, les autres actions possibles sont `closed`,
+`edited`, `assigned`, `unassigned`, `labeled`, `unlabeled` sur GitHub
+et `update`, `close` sur GitLab.
+
+Voir [les quatre routes d’exemple](issues.example.json). Sur un même dépôt,
+une assignation peut légitimement réveiller deux bots si leurs deux routes
+correspondent. Il n’y a pas de reprise automatique des anciennes issues.
+Les issues confidentielles GitLab et les autres types de work items sont
+ignorés. Le bot reçoit `kind: "issue"`, le numéro, l’URL, l’action, le dépôt
+et le fournisseur. Les titres, descriptions et commentaires ne transitent
+pas par le relais.
+
+Pour un dépôt qui accepte des issues externes, commence par un bot de triage.
+Si tu veux lui donner la main sur des correctifs, limite-le à une branche
+ou un worktree dédié et garde une validation humaine avant fusion. Les droits
+de lecture et d’écriture du bot restent indépendants du secret webhook.
+
 ## Lancer le relais
 
 Dans deux processus, avec le même fichier JSON. Le worker tourne avec le
@@ -133,7 +168,9 @@ BOTINUUM_RELAY_E2E_CORE="$PWD/target/debug/botinuum" cargo test -p botinuum-rela
 
 Les tests Rust démarrent le relais sur un port local : signature GitHub,
 GitLab signé et token ancien, rejet des requêtes invalides, filtre relecteur,
-déduplication et reprise de la file après arrêt. Le test avec
+déduplication et reprise de la file après arrêt. Les fixtures d’issues
+couvrent le dépôt entier, les assignations et l’absence de réveil sur une
+édition sans nouvelle assignation. Le test avec
 `BOTINUUM_RELAY_E2E_CORE` appelle le vrai binaire Botinuum et vérifie que les
 événements reprennent la même session avec un faux Claude, sans facturation.
 Une première livraison réelle de chaque instance reste à vérifier après
@@ -141,4 +178,5 @@ déploiement.
 
 Docs : [GitHub](https://docs.github.com/en/webhooks/using-webhooks/validating-webhook-deliveries)
 · [GitLab](https://docs.gitlab.com/user/project/integrations/webhooks/)
-· [événements GitLab](https://docs.gitlab.com/user/project/integrations/webhook_events/#merge-request-events).
+· [événements GitHub](https://docs.github.com/en/webhooks/webhook-events-and-payloads#issues)
+· [événements GitLab](https://docs.gitlab.com/user/project/integrations/webhook_events/#work-item-events).
