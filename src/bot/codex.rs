@@ -4,7 +4,7 @@ use serde_json::{Value, json};
 use std::{
     io::{BufRead, BufReader, Write},
     path::Path,
-    process::{Child, ChildStdin, ChildStdout, Command, Stdio},
+    process::{Child, ChildStdin, ChildStdout, Stdio},
     time::Duration,
 };
 use uuid::Uuid;
@@ -32,10 +32,10 @@ impl Drop for AppServer {
 }
 
 impl AppServer {
-    fn start(dir: &Path, id: &str) -> Result<Self> {
-        let mut child = Command::new("codex")
+    fn start(launch: &super::launch::Launch, id: &str) -> Result<Self> {
+        let mut child = launch
+            .command("codex")
             .arg("app-server")
-            .current_dir(dir)
             .env("BOTINUUM_BOT", id)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
@@ -107,6 +107,7 @@ impl AppServer {
 
 pub(super) fn run(
     dir: &Path,
+    launch: &super::launch::Launch,
     db: &Path,
     config: &BotConfig,
     state_path: &Path,
@@ -114,8 +115,8 @@ pub(super) fn run(
     message: &str,
 ) -> Result<String> {
     let id = &config.id;
-    let instructions = preamble_text(dir, db, id)?;
-    let mut server = AppServer::start(dir, id)?;
+    let instructions = preamble_text(dir, &launch.work, db, id)?;
+    let mut server = AppServer::start(launch, id)?;
     server.call(
         1,
         "initialize",
@@ -127,7 +128,7 @@ pub(super) fn run(
     server.send(json!({"method": "initialized"}))?;
 
     let mut params = json!({
-        "cwd": dir,
+        "cwd": launch.work,
         "sandbox": "workspace-write",
         "approvalPolicy": "never"
     });
@@ -159,6 +160,8 @@ pub(super) fn run(
         let new = Session {
             bot_id: id.clone(),
             agent: Agent::Codex,
+            profile: config.profile,
+            protect_control: config.protect_control,
             session_id,
             system_prompt_mode: config.system_prompt_mode,
         };

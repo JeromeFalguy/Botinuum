@@ -167,6 +167,26 @@ fn same_session_after_soul_edit_and_todo_available_at_start() {
 }
 
 #[test]
+fn old_state_without_profile_fields_resumes_without_moving_the_bot() {
+    let a = TestBot::new();
+    fs::write(a.bot.join("bot.json"), r#"{"id":"revue","agent":"claude"}"#).unwrap();
+    succeeded(a.run().output().unwrap());
+    let mut before = a.state();
+    before.as_object_mut().unwrap().remove("profile");
+    before.as_object_mut().unwrap().remove("protect_control");
+    fs::write(
+        a.bot.join("state.json"),
+        serde_json::to_vec(&before).unwrap(),
+    )
+    .unwrap();
+    succeeded(a.run().output().unwrap());
+    assert_eq!(a.state(), before);
+    let args = a.observed("args");
+    assert_eq!(args.lines().next(), Some("--resume"));
+    assert_eq!(args.lines().nth(2), a.bot.to_str());
+}
+
+#[test]
 fn resume_failure_does_not_replace_the_session() {
     let a = TestBot::new();
     succeeded(a.run().output().unwrap());

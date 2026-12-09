@@ -1,6 +1,6 @@
 [package]
 name = "botinuum"
-version = "0.5.0"
+version = "0.6.0"
 edition = "2024"
 rust-version = "1.85"
 description = "Une todo locale et persistante par bot"
@@ -15,6 +15,9 @@ url = "2.5"
 fs2 = "0.4"
 tempfile = "3"
 uuid = { version = "1", features = ["v4", "serde"] }
+
+[target.'cfg(target_os = "linux")'.dependencies]
+libc = "0.2"
 
 [workspace]
 members = ["crates/relay"]

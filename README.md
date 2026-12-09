@@ -104,6 +104,82 @@ dans le dossier du bot sans escalade. Pour les réveils Codex, la base par défa
 Pour changer de moteur, crée un autre bot : une session existante n’est pas
 convertible d’un moteur à l’autre.
 
+## Choisir un profil : local ou serveur
+
+Le profil fait partie de `bot.json` : `"profile": "shared"` ou
+`"profile": "dedicated"`. Ce choix ne dépend pas du lieu d’exécution.
+Un bot créé avant la 0.6 reste partagé et reprend la même session ; il n’y
+a ni déplacement de données ni nouvelle connexion. Ne change pas le profil
+ni `protectControl` après le premier démarrage : crée un autre bot et
+copie sa mission et sa mémoire pour changer de mode.
+
+**Local, comme Orca.** Utilise explicitement ton accès habituel et tes
+MCP, plugins et réglages existants. N’utilise ce profil qu’avec les droits que
+tu veux réellement donner au bot :
+
+```bash
+BOTS="$HOME/bots-botinuum"
+mkdir -p "$BOTS"
+botinuum bot init --id revue-locale --agent claude --profile shared --dir "$BOTS/revue-locale"
+```
+
+**Serveur autonome.** Sur un compte Linux dédié non privilégié, installe
+le moteur, puis crée et connecte le bot sous ce compte :
+
+```bash
+BOTS="$HOME/bots-botinuum"
+mkdir -p "$BOTS"
+BOT="$BOTS/revue-serveur"
+botinuum bot init --id revue-serveur --agent claude --profile dedicated --dir "$BOT"
+botinuum bot login --dir "$BOT"
+botinuum bot run --dir "$BOT" --prompt "Résume ta mission sans utiliser d’outil."
+```
+
+Le profil dédié garde sa connexion et ses sessions sous `profile/`.
+Il utilise un HOME et un dossier moteur distincts, sans importer les variables
+d’identification de ton shell. Garde le binaire du moteur dans le PATH du
+compte de service, y compris dans cron. Pour Claude, `mcp.json` est vide à la
+création et seul ce fichier est chargé par le lanceur pour les MCP non gérés.
+Ajoute-y uniquement les serveurs désirés. Les politiques d’entreprise du moteur
+continuent de s’appliquer. Pour Codex, configure les extensions dans
+`profile/.codex/` après connexion. Botinuum ne lit ni ne copie les jetons.
+
+**Protection des écritures.** Le profil dédié active `"protectControl": true`
+à la création ; le profil partagé peut l’activer aussi avec
+`bot init --protect-control`. Il faut un noyau Linux/WSL2 qui expose
+Landlock ABI 3 ou plus (noyau amont 6.2+, avec Landlock activé). Si le noyau
+refuse la protection, le moteur ne démarre pas. Pour un essai local en
+connaissance de cause, `--no-protect-control` à la création désactive cette
+protection, sans fusionner les profils.
+
+- En mode protégé, l’agent travaille dans `work/` (mémoire, fichiers de
+  travail, todo `work/items.sqlite` et dossier temporaire). Le pré-check
+  `fileExists` y cherche son fichier. Pour lire la todo, utilise
+  `botinuum --db "$BOT/work/items.sqlite" --bot revue-serveur list`.
+- Les fichiers `bot.json`, `SOUL.md`, `state.json` et `runs/` restent
+  à la racine, en dehors des dossiers où le moteur peut ouvrir des fichiers en
+  écriture ou en créer, supprimer ou renommer. Le lanceur, lui, peut toujours
+  les écrire. Le moteur peut aussi écrire dans son profil. En mode partagé
+  protégé, les outils qui veulent modifier d’autres chemins de ton HOME ou
+  un dépôt en dehors de `work/` échoueront.
+- Ce périmètre d’écriture ne cache pas les fichiers lisibles, ne bloque pas
+  le réseau et ne constitue pas un cloisonnement entre utilisateurs.
+  Ne donne pas au compte de service accès à tes fichiers ni à un autre
+  processus privilégié. Donne au bot des droits GitLab minimaux et ne stocke
+  ni secrets ni jetons dans sa mission ou sa mémoire.
+
+**Valider le noyau avant de déployer :**
+
+```bash
+BOTINUUM_REQUIRE_LANDLOCK=1 cargo test --locked --test profiles \
+  shared_and_dedicated_profiles_protect_control_or_fail_closed -- --nocapture
+```
+
+Le test lance un Claude simulé : il vérifie que la mission, la configuration,
+l’état et les journaux sont protégés, sans empêcher les écritures dans
+`work/`. Teste ensuite la connexion et deux réveils réels avec ton moteur
+avant d’activer un cron.
+
 ## Mission et prompt système
 
 Dans `bot.json`, `"systemPromptMode": "append"` est le mode par défaut,
