@@ -53,15 +53,70 @@ botinuum bot init --id revue --dir "$HOME/bots-botinuum/revue"
 botinuum bot run --dir "$HOME/bots-botinuum/revue" --prompt "Bonjour ! Quelle est ta mission ?"
 ```
 
-Utilise un identifiant unique par bot : il sert aussi à sélectionner sa todo. Le dossier doit être neuf à l’initialisation. Modifie ensuite **SOUL.md** pour donner sa mission au bot, puis relance avec une autre demande. Exemple de validation sans accès à un dépôt de travail :
+Utilise un identifiant unique par bot : il sert aussi à sélectionner sa
+todo. Le dossier doit être neuf à l’initialisation. Modifie ensuite
+**SOUL.md** pour donner sa mission au bot.
 
-1. Dans `SOUL.md`, demande que le premier mot des réponses soit `PAPRIKA`. Au premier réveil, demande au bot de retenir le mot `LUCIOLE` dans la conversation et affiche la réponse.
-2. Remplace la consigne `PAPRIKA` par `CUMIN`. Relance avec `--prompt "Quel mot t’ai-je demandé de retenir au premier réveil ?"`.
-3. La réponse attendue commence par `CUMIN` et mentionne `LUCIOLE`. Dans `runs/`, vérifie deux réveils réussis (`start`, puis `resume`) avec le **même** identifiant. Ce test n’est pas lancé automatiquement : il utilise ta session Claude Code.
+### Tester Claude et la todo avant de copier un bot Orca
+
+Dans WSL, vérifie `claude --version` et `claude auth status`. Pour ce
+premier essai, utilise une mission fictive et une base SQLite dédiée.
+Le profil partagé conserve les règles et intégrations de ton Claude Code
+habituel ; vérifie-les avant de le lancer. Si tu veux une connexion distincte,
+choisis le [profil dédié](#choisir-un-profil--local-ou-serveur).
+
+```bash
+ROOT="$(mktemp -d "$HOME/botinuum-essai.XXXXXX")"
+BOT="$ROOT/bot"
+DB="$BOT/items.sqlite"
+ID="$(basename "$ROOT" | tr . -)"
+botinuum bot init --id "$ID" --agent claude --profile shared --dir "$BOT"
+
+printf '%s\n' 'Commence tes réponses par PAPRIKA.' > "$BOT/SOUL.md"
+botinuum --db "$DB" bot run --dir "$BOT" --prompt \
+  "Retiens le mot LUCIOLE dans cette conversation. Avec l’outil MCP Botinuum, crée un item de titre 'Vérifier le réveil' et de clé essai-claude. N’utilise ni Bash ni d’autre outil."
+botinuum --db "$DB" --bot "$ID" list --state todo --json
+
+printf '%s\n' 'Commence tes réponses par CUMIN.' > "$BOT/SOUL.md"
+botinuum --db "$DB" bot run --dir "$BOT" --prompt \
+  "Rappelle le mot du premier réveil. Utilise uniquement les outils MCP Botinuum pour retrouver l’item de clé essai-claude et le marquer terminé."
+botinuum --db "$DB" --bot "$ID" list --state done --json
+botinuum bot history --dir "$BOT" --limit 2 --json
+```
+
+Attendu : un item ouvert après le premier tour, le **même ID d’item** en
+`done` après le deuxième, une deuxième réponse qui combine **CUMIN** et
+**LUCIOLE**, et deux lignes du journal `start` / `resume` avec le même
+`session_id`. Aucun relais, dépôt métier ni cron n’est nécessaire.
+
+Botinuum expose à Claude six outils MCP locaux pour la todo (ajouter,
+lister, lire, noter, terminer, rouvrir). Il préautorise uniquement ces outils,
+pas Bash. Ils visent la base et la liste du réveil et n’acceptent aucun
+chemin à lire. Le serveur transite par stdin/stdout, sans port réseau.
+Les refus imposés par la configuration de Claude Code restent applicables.
+Si les outils n’apparaissent pas, vérifie que le profil ou la politique
+d’entreprise autorise le serveur local `botinuum_todo` ; ne désactive pas
+les contrôles de permission pour contourner ce refus.
 
 Le bot travaille dans son propre dossier. `AGENTS.md` porte le socle commun ; `CLAUDE.md` l’importe avec `@AGENTS.md`. À chaque réveil, Botinuum compose un fichier temporaire privé avec **SOUL.md**, la capacité todo et **MEMORY.md** (présentée comme des faits), puis le transmet à Claude via `--append-system-prompt-file`. Le drapeau `--system-prompt-snapshot off` lui demande de reconstruire le prompt à la reprise au lieu de réutiliser sa version initiale. Voir [les options Claude Code](https://code.claude.com/docs/en/cli-reference#system-prompt-flags).
 
-`state.json` garde l’identifiant déjà réservé. Si une reprise échoue, elle ne démarre pas une autre conversation en silence. Si Claude échoue avant d’avoir créé sa conversation, l’ID réservé peut être inutilisable : vérifie que la première session existe dans Claude Code ou crée explicitement un nouveau bot de test dans un autre dossier. Le journal `runs/` garde dates, ID et statut, pas les messages ; l’historique de conversation reste chez Claude Code. Les droits et approbations sont ceux de Claude Code : Botinuum n’active pas de contournement des permissions et ses fichiers de consignes ne sont pas un contrôle d’accès.
+`state.json` garde l’identifiant déjà réservé. Si une reprise échoue, elle
+ne démarre pas une autre conversation en silence. Si le premier réveil a
+échoué avant de créer la session Claude, corrige d’abord la cause (version,
+connexion ou politique). Vérifie ensuite l’identifiant affiché et, seulement
+si tu veux repartir avec une nouvelle conversation, archive-le :
+
+```bash
+botinuum bot status --dir "$BOT"
+botinuum bot reset-session --dir "$BOT" --expect ID_AFFICHE
+```
+
+La commande vérifie l’ID et refuse si un réveil est en cours. Elle archive
+l’état actif sans effacer le transcript du moteur, la todo ni `runs/`.
+Le réveil suivant crée une nouvelle session. Les journaux gardent dates,
+ID et statut, pas les messages ; les conversations restent chez Claude Code.
+Les droits et approbations sont ceux de Claude Code : les consignes du bot
+ne sont pas un contrôle d’accès.
 
 Un lancement concurrent dans le même dossier est refusé. Exécuter le bot avec un modèle utilise ton accès Claude habituel.
 
@@ -139,8 +194,8 @@ Le profil dédié garde sa connexion et ses sessions sous `profile/`.
 Il utilise un HOME et un dossier moteur distincts, sans importer les variables
 d’identification de ton shell. Garde le binaire du moteur dans le PATH du
 compte de service, y compris dans cron. Pour Claude, `mcp.json` est vide à la
-création et seul ce fichier est chargé par le lanceur pour les MCP non gérés.
-Ajoute-y uniquement les serveurs désirés. Les politiques d’entreprise du moteur
+création et le lanceur y ajoute uniquement sa todo locale.
+Ajoute-y les serveurs supplémentaires que tu veux autoriser à être chargés. Les politiques d’entreprise du moteur
 continuent de s’appliquer. Pour Codex, configure les extensions dans
 `profile/.codex/` après connexion. Botinuum ne lit ni ne copie les jetons.
 
@@ -293,6 +348,16 @@ La durée est exprimée en jours de 24 h à partir du passage à `done`, pas de 
 ## Tests
 
 `cargo test --workspace --locked` teste les deux packages. Les tests de la CLI couvrent l’état, isolation par bot, persistance, rétention, contexte et écritures concurrentes. Le parcours du lanceur utilise un faux exécutable Claude : deux réveils, soul modifiée, todo accessible et même ID de session. Le lanceur Codex est testé avec un faux serveur JSON-RPC (création, reprise, mission actualisée et refus de changer le moteur). Le comportement des modèles se valide séparément avec les essais ci-dessus.
+
+Vérification de la v0.7.0 : 29 tests Rust, avec le relais relié au
+binaire cœur compilé, et contrôles de format et Clippy. Le vrai binaire
+Claude Code 2.1.258 a aussi effectué deux réveils en mode partagé puis deux
+en mode dédié, protection Landlock désactivée pour ce dernier essai. Un
+serveur simulant le modèle sur `localhost` a demandé la création puis la
+terminaison d’un item ; les deux profils ont conservé le même ID de session
+entre leurs deux réveils et transmis le nouveau `SOUL.md`. Aucun vrai modèle
+ni abonnement utilisé. L’essai de ton compte et de ses politiques WSL
+reste la validation finale.
 
 Vérification de la v0.4.0 : 16 tests Rust. Le test supplémentaire ci-dessous
 a aussi passé avec le vrai binaire Codex CLI 0.120.0 et un serveur de modèle

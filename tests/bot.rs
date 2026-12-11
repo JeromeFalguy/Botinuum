@@ -167,6 +167,81 @@ fn same_session_after_soul_edit_and_todo_available_at_start() {
 }
 
 #[test]
+fn explicit_reset_archives_failed_start_and_retries_with_a_new_id() {
+    let a = TestBot::new();
+    failed(
+        a.run().env("TEST_FAILURE", "1").output().unwrap(),
+        "Claude Code a échoué",
+    );
+    let prior = a.state();
+    let previous_id = prior["session_id"].as_str().unwrap();
+    let reset = |id: &str| {
+        a.command()
+            .args(["bot", "reset-session", "--expect", id, "--dir"])
+            .arg(&a.bot)
+            .output()
+            .unwrap()
+    };
+    failed(reset("00000000-0000-4000-8000-000000000001"), "identifiant");
+    assert_eq!(a.state(), prior);
+    let lock = fs::OpenOptions::new()
+        .write(true)
+        .open(a.bot.join(".run.lock"))
+        .unwrap();
+    FileExt::lock_exclusive(&lock).unwrap();
+    failed(reset(previous_id), "déjà en cours");
+    drop(lock);
+    succeeded(reset(previous_id));
+    let archived = fs::read_dir(&a.bot)
+        .unwrap()
+        .map(|e| e.unwrap().path())
+        .find(|p| {
+            p.file_name()
+                .unwrap()
+                .to_string_lossy()
+                .starts_with("session-archive-")
+        })
+        .unwrap();
+    assert_eq!(
+        serde_json::from_slice::<Value>(&fs::read(archived).unwrap()).unwrap(),
+        prior
+    );
+    assert!(!a.bot.join("state.json").exists());
+    succeeded(a.run().output().unwrap());
+    assert_ne!(a.state()["session_id"], previous_id);
+    assert_eq!(a.runs().len(), 2);
+}
+
+#[test]
+fn claude_receives_only_the_scoped_todo_allow_rules() {
+    let a = TestBot::new();
+    let fixture = a.temp.path().join("claude");
+    let script = fs::read_to_string(&fixture).unwrap();
+    let script = script.replace(
+        "printf '%s' \"$6\" >",
+        r#"test "${10}" = "--mcp-config"
+cp "${11}" "$TEST_OBSERVED.mcp-config"
+test "${12}" = "--allowedTools"
+printf '%s' "${13}" > "$TEST_OBSERVED.allowed"
+test "$#" -eq 13
+printf '%s' "$6" >"#,
+    );
+    fs::write(&fixture, script).unwrap();
+    succeeded(a.run().output().unwrap());
+    assert_eq!(
+        a.observed("allowed"),
+        "mcp__botinuum_todo__add,mcp__botinuum_todo__list,mcp__botinuum_todo__show,mcp__botinuum_todo__note,mcp__botinuum_todo__done,mcp__botinuum_todo__reopen"
+    );
+    let cfg: Value = serde_json::from_str(&a.observed("mcp-config")).unwrap();
+    let server = &cfg["mcpServers"]["botinuum_todo"];
+    assert_eq!(server["type"], "stdio");
+    assert_eq!(
+        server["args"],
+        serde_json::json!(["--db", a.db, "--bot", "revue", "todo-mcp"])
+    );
+}
+
+#[test]
 fn old_state_without_profile_fields_resumes_without_moving_the_bot() {
     let a = TestBot::new();
     fs::write(a.bot.join("bot.json"), r#"{"id":"revue","agent":"claude"}"#).unwrap();

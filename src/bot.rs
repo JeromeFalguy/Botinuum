@@ -1,6 +1,7 @@
 mod codex;
 mod launch;
 mod ops;
+pub(crate) mod todo_mcp;
 
 use crate::{context_text, store::Result, valid_bot_name};
 use clap::{Subcommand, ValueEnum};
@@ -48,6 +49,14 @@ pub enum BotCommand {
     Login {
         #[arg(long, default_value = ".")]
         dir: PathBuf,
+    },
+    /// Archiver la session active sans supprimer l’historique ni la todo.
+    ResetSession {
+        #[arg(long, default_value = ".")]
+        dir: PathBuf,
+        /// Identifiant actif affiché par bot status, à confirmer explicitement.
+        #[arg(long)]
+        expect: Uuid,
     },
     /// Réveiller le bot manuellement.
     Run {
@@ -189,6 +198,7 @@ pub fn execute(command: BotCommand, db: Option<&Path>) -> Result<()> {
             protect_control || (profile == Profile::Dedicated && !no_protect_control),
         ),
         BotCommand::Login { dir } => login(&dir),
+        BotCommand::ResetSession { dir, expect } => reset_session(&dir, expect),
         BotCommand::Run { dir, prompt, json } => wake(&dir, db, Wake::Manual(prompt), json),
         BotCommand::Wake {
             dir,
@@ -401,6 +411,36 @@ fn login(dir: &Path) -> Result<()> {
     Ok(())
 }
 
+fn run_lock(dir: &Path) -> Result<File> {
+    let lock = fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(dir.join(".run.lock"))?;
+    FileExt::try_lock_exclusive(&lock).map_err(|e|format!("Bot indisponible : un réveil est déjà en cours ou le verrou n’est pas accessible ({e})."))?;
+    Ok(lock)
+}
+
+fn reset_session(dir: &Path, expect: Uuid) -> Result<()> {
+    let dir = dir.canonicalize()?;
+    let _lock = run_lock(&dir)?;
+    let config = load_config(&dir)?;
+    let session = load_session(&dir, &config)?.ok_or("Le bot n’a pas de session active.")?;
+    if expect != session.session_id {
+        return Err(
+            "L’identifiant attendu ne correspond pas à la session active ; rien n’a été modifié."
+                .into(),
+        );
+    }
+    let archive_name = format!("session-archive-{expect}-{}.json", Uuid::new_v4());
+    fs::rename(dir.join("state.json"), dir.join(&archive_name))?;
+    println!(
+        "Session archivée dans {archive_name}. Le prochain lancement créera une nouvelle conversation."
+    );
+    Ok(())
+}
+
 fn version_ok(text: &str) -> bool {
     let mut parts = text
         .split_whitespace()
@@ -449,6 +489,10 @@ fn preamble(dir: &Path, work: &Path, db: &Path, id: &str, mode: PromptMode) -> R
     if mode == PromptMode::Replace {
         writeln!(f, "{COMMON}")?;
     }
+    writeln!(
+        f,
+        "Pour consulter, ajouter, annoter ou terminer les items avec Claude Code, utilise en priorité les outils MCP du serveur botinuum_todo. N’utilise pas Bash pour la todo si ces outils sont indisponibles : signale le blocage."
+    )?;
     f.write_all(preamble_text(dir, work, db, id)?.as_bytes())?;
     f.flush()?;
     Ok(f.into_temp_path())
@@ -527,13 +571,7 @@ fn wake(dir: &Path, db: Option<&Path>, wake: Wake, json: bool) -> Result<()> {
     if message.trim().is_empty() {
         return Err("Le message de réveil est vide.".into());
     }
-    let lock = fs::OpenOptions::new()
-        .read(true)
-        .write(true)
-        .create(true)
-        .truncate(false)
-        .open(dir.join(".run.lock"))?;
-    FileExt::try_lock_exclusive(&lock).map_err(|e|format!("Bot indisponible : un réveil est déjà en cours ou le verrou n’est pas accessible ({e})."))?;
+    let _lock = run_lock(&dir)?;
     let mut session = load_session(&dir, &config)?;
     let resume = session.is_some();
 
@@ -683,6 +721,12 @@ fn run_claude(
     check_claude(launch)?;
     let instructions = preamble(dir, &launch.work, db, &config.id, config.system_prompt_mode)?;
     let prompt_file: &Path = instructions.as_ref();
+    let mcp_base = if config.profile == Profile::Dedicated {
+        read_json(&dir.join("mcp.json"))?
+    } else {
+        serde_json::json!({"mcpServers": {}})
+    };
+    let mcp_config = todo_mcp::claude_config(db, &config.id, mcp_base)?;
     let mut cmd = launch.command("claude");
     cmd.env("BOTINUUM_BOT", &config.id)
         .args([
@@ -703,10 +747,12 @@ fn run_claude(
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
     if config.profile == Profile::Dedicated {
-        cmd.arg("--strict-mcp-config")
-            .arg("--mcp-config")
-            .arg(dir.join("mcp.json"));
+        cmd.arg("--strict-mcp-config");
     }
+    cmd.arg("--mcp-config")
+        .arg(std::path::absolute(mcp_config.path())?)
+        .arg("--allowedTools")
+        .arg(todo_mcp::permissions());
     // Reserve identity before starting the process. A failure never silently forks the conversation.
     if !resume {
         put_json(&state_path, session)?;

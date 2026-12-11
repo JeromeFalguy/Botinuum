@@ -109,6 +109,19 @@ pub fn list(db: &Connection, bot: &str, state: Option<&str>) -> Result<Vec<Item>
         .collect::<rusqlite::Result<_>>()?)
 }
 
+pub fn list_limited(
+    db: &Connection,
+    bot: &str,
+    state: Option<&str>,
+    limit: u32,
+) -> Result<Vec<Item>> {
+    let mut q = db.prepare(&format!(
+        "{SELECT} WHERE bot=?1 AND (?2 IS NULL OR state=?2) ORDER BY state DESC,priority DESC,id LIMIT ?3"
+    ))?;
+    Ok(q.query_map(params![bot, state, limit], row)?
+        .collect::<rusqlite::Result<_>>()?)
+}
+
 pub fn get(db: &Connection, bot: &str, id: i64) -> Result<Item> {
     db.query_row(
         &format!("{SELECT} WHERE bot=? AND id=?"),

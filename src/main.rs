@@ -88,6 +88,8 @@ enum Command {
         #[arg(long)]
         json: bool,
     },
+    #[command(hide = true)]
+    TodoMcp,
     /// Générer le bloc d’instructions à injecter au démarrage d’un agent.
     Context,
 }
@@ -223,6 +225,7 @@ fn run(cli: Cli) -> Result<()> {
     };
     let command = match cli.command {
         Command::Bot { .. } => unreachable!(),
+        Command::TodoMcp => return bot::todo_mcp::serve(&path, bot),
         Command::Context => {
             println!("{}", context_text(bot, &path)?);
             return Ok(());
@@ -338,7 +341,7 @@ fn run(cli: Cli) -> Result<()> {
                 }
             })
         }
-        Command::Context | Command::Bot { .. } => unreachable!(),
+        Command::Context | Command::TodoMcp | Command::Bot { .. } => unreachable!(),
     }
 }
 
