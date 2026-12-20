@@ -18,6 +18,7 @@ use url::Url;
 enum Provider {
     Github,
     Gitlab,
+    Generic,
 }
 
 #[derive(Clone, Copy, Default, Deserialize, PartialEq, Eq)]
@@ -31,6 +32,7 @@ enum Kind {
 #[derive(Clone, Copy, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 enum Auth {
+    GenericHmac,
     GithubHmac,
     GitlabToken,
     GitlabSigning,
@@ -50,8 +52,9 @@ pub struct Route {
     provider: Provider,
     #[serde(default)]
     kind: Kind,
-    #[serde(deserialize_with = "parse_instance")]
-    instance: Url,
+    #[serde(default, deserialize_with = "parse_instance")]
+    instance: Option<Url>,
+    #[serde(default)]
     repository: String,
     actions: BTreeSet<String>,
     auth: Auth,
@@ -83,9 +86,13 @@ fn check_url(url: &Url) -> bool {
         && url.fragment().is_none()
 }
 
-fn parse_instance<'de, D: serde::Deserializer<'de>>(d: D) -> std::result::Result<Url, D::Error> {
+fn parse_instance<'de, D: serde::Deserializer<'de>>(
+    d: D,
+) -> std::result::Result<Option<Url>, D::Error> {
     let source = String::deserialize(d)?;
-    raw_url(&source).ok_or_else(|| serde::de::Error::custom("URL d’instance invalide"))
+    raw_url(&source)
+        .map(Some)
+        .ok_or_else(|| serde::de::Error::custom("URL d’instance invalide"))
 }
 
 fn raw_url(value: &str) -> Option<Url> {
@@ -132,6 +139,52 @@ impl Route {
         {
             return Err("Nom de variable secretEnv invalide.".into());
         }
+        if self.provider == Provider::Generic {
+            if !matches!(self.auth, Auth::GenericHmac)
+                || self.instance.is_some()
+                || !self.repository.is_empty()
+                || self.reviewer_id.is_some()
+                || self.assignee_id.is_some()
+                || self.kind != Kind::Review
+                || self.actions.is_empty()
+                || self.actions.iter().any(|e| !slug(e, 80, true))
+            {
+                return Err("Route générique invalide : generic-hmac et liste d’événements requises, sans filtres de forge.".into());
+            }
+        } else {
+            self.validate_forge()?;
+        }
+        if load_secrets {
+            let value = std::env::var(&self.secret_env)
+                .ok()
+                .filter(|s| !s.is_empty())
+                .ok_or("Secret absent.")?;
+            self.secret = match self.auth {
+                Auth::GitlabSigning => {
+                    let encoded = value
+                        .strip_prefix("whsec_")
+                        .ok_or("Clé GitLab sans préfixe whsec_.")?;
+                    let key = STANDARD
+                        .decode(encoded)
+                        .map_err(|_| "Clé GitLab base64 invalide.")?;
+                    if key.len() < 32 {
+                        return Err("Clé GitLab trop courte.".into());
+                    }
+                    key
+                }
+                Auth::GenericHmac if value.len() < 32 => {
+                    return Err("Secret générique trop court (32 octets minimum).".into());
+                }
+                _ => value.into_bytes(),
+            };
+        }
+        Ok(())
+    }
+
+    fn validate_forge(&self) -> Result<()> {
+        if self.instance.is_none() {
+            return Err("Instance obligatoire.".into());
+        }
         let segments: Vec<_> = self.repository.split('/').collect();
         if segments.len() < 2
             || (self.provider == Provider::Github && segments.len() != 2)
@@ -149,6 +202,7 @@ impl Route {
             return Err("Authentification incompatible avec le fournisseur.".into());
         }
         let (actions, assignment_actions): (&[&str], &[&str]) = match (self.provider, self.kind) {
+            (Provider::Generic, _) => return Err("Fournisseur incompatible".into()),
             (Provider::Github, Kind::Review) => (
                 &[
                     "opened",
@@ -211,49 +265,30 @@ impl Route {
                 "Le filtre exige un ID positif et des actions d’attribution compatibles.".into(),
             );
         }
-        if load_secrets {
-            let value = std::env::var(&self.secret_env)
-                .ok()
-                .filter(|s| !s.is_empty())
-                .ok_or("Secret absent.")?;
-            self.secret = match self.auth {
-                Auth::GitlabSigning => {
-                    let encoded = value
-                        .strip_prefix("whsec_")
-                        .ok_or("Clé GitLab sans préfixe whsec_.")?;
-                    let key = STANDARD
-                        .decode(encoded)
-                        .map_err(|_| "Clé GitLab base64 invalide.")?;
-                    if key.len() < 32 {
-                        return Err("Clé GitLab trop courte.".into());
-                    }
-                    key
-                }
-                _ => value.into_bytes(),
-            };
-        }
+
         Ok(())
     }
-
     pub fn accept(
         &self,
         name: &str,
         headers: &HeaderMap,
         body: &[u8],
     ) -> std::result::Result<Option<(String, Value)>, StatusCode> {
-        let delivery = self.authenticate(headers, body)?;
         let (event_header, event) = match (self.provider, self.kind) {
+            (Provider::Generic, _) => return self.generic(name, headers, body),
             (Provider::Github, Kind::Review) => ("x-github-event", "pull_request"),
             (Provider::Gitlab, Kind::Review) => ("x-gitlab-event", "Merge Request Hook"),
             (Provider::Github, Kind::Issue) => ("x-github-event", "issues"),
             (Provider::Gitlab, Kind::Issue) => ("x-gitlab-event", "Issue Hook"),
         };
+        let delivery = self.authenticate(headers, body)?;
         if header(headers, event_header) != Some(event) {
             return Ok(None);
         }
         let raw: Value = serde_json::from_slice(body).map_err(|_| StatusCode::BAD_REQUEST)?;
         let (provider, repo, action, attrs, number_key, url_key, suffix) =
             match (self.provider, self.kind) {
+                (Provider::Generic, _) => return Err(StatusCode::BAD_REQUEST),
                 (Provider::Github, kind) => {
                     let (object, suffix) = match kind {
                         Kind::Review => ("pull_request", "/pull/"),
@@ -311,7 +346,8 @@ impl Route {
         {
             return Ok(None);
         }
-        let origin = self.instance.as_str().trim_end_matches('/');
+        let instance = self.instance.as_ref().ok_or(StatusCode::BAD_REQUEST)?;
+        let origin = instance.as_str().trim_end_matches('/');
         let expected = format!("{origin}/{}{suffix}{number}", self.repository);
         let canonical = Url::parse(&expected).map_err(|_| StatusCode::BAD_REQUEST)?;
         let path = source.path().trim_end_matches('/');
@@ -322,7 +358,7 @@ impl Route {
             Provider::Github if path.eq_ignore_ascii_case(canonical.path()) => expected,
             Provider::Gitlab if path == canonical.path() => expected,
             Provider::Gitlab if self.kind == Kind::Issue => {
-                let prefix = self.instance.path().trim_end_matches('/');
+                let prefix = instance.path().trim_end_matches('/');
                 let Some(alias) = ["/issues/", "/-/work_items/", "/work_items/"]
                     .into_iter()
                     .find(|alias| path == format!("{prefix}/{}{alias}{number}", self.repository))
@@ -344,6 +380,49 @@ impl Route {
         Ok(Some((key, data)))
     }
 
+    fn generic(
+        &self,
+        name: &str,
+        headers: &HeaderMap,
+        body: &[u8],
+    ) -> std::result::Result<Option<(String, Value)>, StatusCode> {
+        #[derive(Deserialize)]
+        #[serde(deny_unknown_fields)]
+        struct Envelope {
+            id: String,
+            event: String,
+            data: serde_json::Map<String, Value>,
+        }
+        let denied = StatusCode::UNAUTHORIZED;
+        if body.len() > 8192 {
+            return Err(StatusCode::PAYLOAD_TOO_LARGE);
+        }
+        let ts = header(headers, "x-botinuum-timestamp").ok_or(denied)?;
+        if ts.parse::<u64>().map_err(|_| denied)?.abs_diff(unix_time()) > 300 {
+            return Err(denied);
+        }
+        let sig = header(headers, "x-botinuum-signature").ok_or(denied)?;
+        let mut mac = Hmac::<Sha256>::new_from_slice(&self.secret).map_err(|_| denied)?;
+        mac.update(format!("v1.{name}.{ts}.").as_bytes());
+        mac.update(body);
+        let expected = format!("sha256={:x}", mac.finalize().into_bytes());
+        if !bool::from(expected.as_bytes().ct_eq(sig.as_bytes())) {
+            return Err(denied);
+        }
+        let e: Envelope = serde_json::from_slice(body).map_err(|_| StatusCode::BAD_REQUEST)?;
+        if !slug(&e.id, 128, true) || !slug(&e.event, 80, true) {
+            return Err(StatusCode::BAD_REQUEST);
+        }
+        if !self.actions.contains(&e.event) {
+            return Ok(None);
+        }
+        let key = format!("webhook-{:x}", Sha256::digest(format!("{name}:{}", e.id)));
+        Ok(Some((
+            key,
+            json!({"provider":"generic","id":e.id,"event":e.event,"data":e.data}),
+        )))
+    }
+
     fn authenticate(
         &self,
         headers: &HeaderMap,
@@ -353,6 +432,7 @@ impl Route {
             || Hmac::<Sha256>::new_from_slice(&self.secret).expect("HMAC accepte toute longueur");
         let unauthorized = StatusCode::UNAUTHORIZED;
         match self.auth {
+            Auth::GenericHmac => Err(unauthorized),
             Auth::GithubHmac => {
                 let signature = header(headers, "x-hub-signature-256").ok_or(unauthorized)?;
                 let mut m = mac();
@@ -451,6 +531,7 @@ impl Route {
             })
         };
         match self.provider {
+            Provider::Generic => false,
             Provider::Github => {
                 action == "review_requested"
                     && payload["requested_reviewer"]["id"].as_u64() == Some(id)
