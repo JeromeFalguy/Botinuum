@@ -4,6 +4,7 @@ version = "0.2.0"
 edition = "2024"
 rust-version = "1.85"
 description = "Relais de webhooks GitHub et GitLab pour Botinuum"
+license = "MIT"
 
 [dependencies]
 axum = { version = "0.8", default-features = false, features = ["http1", "tokio"] }

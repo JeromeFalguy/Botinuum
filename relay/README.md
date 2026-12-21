@@ -23,14 +23,18 @@ Botinuum **0.5.0+**. Les deux packages ont leur propre version.
 ## Préparer le bot et la route
 
 1. Installer Botinuum 0.5.0+ (`cargo install --path . --locked` dans le dépôt),
-   puis créer et authentifier un bot Claude ou Codex comme décrit dans le
-   [README principal](../README.md). Ajouter un déclencheur du type `event`
+   puis créer et authentifier un bot Claude ou Codex en profil dédié comme
+   décrit dans le [README principal](../README.md). Au démarrage, `serve`
+   et `worker` signalent sur stderr les routes vers des bots en profil
+   partagé, qui chargent les réglages et outils de l’utilisateur.
+   Ajouter un déclencheur du type `event`
    dans son `bot.json`. Exemple :
 
    ```json
    {
      "id": "revue-github",
      "agent": "codex",
+     "profile": "dedicated",
      "triggers": {
        "pr": {
          "type": "event",

@@ -90,13 +90,28 @@ Attendu : un item ouvert après le premier tour, le **même ID d’item** en
 `session_id`. Aucun relais, dépôt métier ni cron n’est nécessaire.
 
 Botinuum expose à Claude six outils MCP locaux pour la todo (ajouter,
-lister, lire, noter, terminer, rouvrir). Il préautorise uniquement ces outils,
-pas Bash. Ils visent la base et la liste du réveil et n’acceptent aucun
+lister, lire, noter, terminer, rouvrir). Le lanceur préautorise ces outils
+ainsi que `Edit` et `Write` limités à `MEMORY.md` à la racine du dossier
+de travail. Bash reste soumis aux règles du profil Claude. Les outils MCP
+visent la base et la liste du réveil et n’acceptent aucun
 chemin à lire. Le serveur transite par stdin/stdout, sans port réseau.
 Les refus imposés par la configuration de Claude Code restent applicables.
 Si les outils n’apparaissent pas, vérifie que le profil ou la politique
 d’entreprise autorise le serveur local `botinuum_todo` ; ne désactive pas
 les contrôles de permission pour contourner ce refus.
+
+Pour tester la mémoire entre deux réveils, ajoute un fait fictif et vérifie
+qu’il apparaît dans le fichier, puis demande au bot de le relire :
+
+```bash
+MEMORY="$BOT/MEMORY.md"
+# Avec protectControl, utilise MEMORY="$BOT/work/MEMORY.md" et DB="$BOT/work/items.sqlite".
+botinuum --db "$DB" bot run --dir "$BOT" --prompt \
+  "Utilise Edit pour noter dans MEMORY.md que je préfère les tableaux courts."
+grep -F 'tableaux courts' "$MEMORY"
+botinuum --db "$DB" bot run --dir "$BOT" --prompt \
+  "Quelle préférence de présentation est inscrite dans MEMORY.md ?"
+```
 
 Le bot travaille dans son propre dossier. `AGENTS.md` porte le socle commun ; `CLAUDE.md` l’importe avec `@AGENTS.md`. À chaque réveil, Botinuum compose un fichier temporaire privé avec **SOUL.md**, la capacité todo et **MEMORY.md** (présentée comme des faits), puis le transmet à Claude via `--append-system-prompt-file`. Le drapeau `--system-prompt-snapshot off` lui demande de reconstruire le prompt à la reprise au lieu de réutiliser sa version initiale. Voir [les options Claude Code](https://code.claude.com/docs/en/cli-reference#system-prompt-flags).
 
@@ -159,6 +174,29 @@ dans le dossier du bot sans escalade. Pour les réveils Codex, la base par défa
 Pour changer de moteur, crée un autre bot : une session existante n’est pas
 convertible d’un moteur à l’autre.
 
+### Accès réseau des commandes Codex
+
+Par défaut, le sandbox `workspace-write` coupe les connexions sortantes
+des commandes du bot. Pour un bot qui doit joindre une forge ou cloner un
+dépôt, ajoute à la configuration [Codex](https://developers.openai.com/codex/config-reference)
+de son profil :
+
+```toml
+[sandbox_workspace_write]
+network_access = true
+```
+
+Le fichier est `profile/.codex/config.toml` dans le dossier d’un bot dédié,
+ou `$CODEX_HOME/config.toml` pour un profil partagé (`~/.codex/config.toml`
+par défaut).
+
+Pour régler l’accès bot par bot, ajoute `"codexNetworkAccess": true` ou
+`false` à son `bot.json`. Ce champ prime sur la valeur du profil à la
+création et à la reprise de la session. En son absence, la configuration
+du profil s’applique. Le sandbox reste en `workspace-write` avec les
+approbations désactivées. Ce réglage concerne les commandes du bot. La
+connexion de Codex à son fournisseur de modèle est distincte.
+
 ## Choisir un profil : local ou serveur
 
 Le profil fait partie de `bot.json` : `"profile": "shared"` ou
@@ -207,6 +245,12 @@ refuse la protection, le moteur ne démarre pas. Pour un essai local en
 connaissance de cause, `--no-protect-control` à la création désactive cette
 protection, sans fusionner les profils.
 
+Vérifie le noyau avec `uname -r` avant de créer un bot protégé. Sous WSL,
+si la version est antérieure à 6.2, lance `wsl --update` depuis PowerShell.
+Après avoir terminé le travail en cours dans les distributions, lance
+`wsl --shutdown`, rouvre Ubuntu et vérifie à nouveau `uname -r`.
+Le test ci-dessous vérifie que le noyau fournit réellement l’ABI 3.
+
 - En mode protégé, l’agent travaille dans `work/` (mémoire, fichiers de
   travail, todo `work/items.sqlite` et dossier temporaire). Le pré-check
   `fileExists` y cherche son fichier. Pour lire la todo, utilise
@@ -214,9 +258,18 @@ protection, sans fusionner les profils.
 - Les fichiers `bot.json`, `SOUL.md`, `state.json` et `runs/` restent
   à la racine, en dehors des dossiers où le moteur peut ouvrir des fichiers en
   écriture ou en créer, supprimer ou renommer. Le lanceur, lui, peut toujours
-  les écrire. Le moteur peut aussi écrire dans son profil. En mode partagé
-  protégé, les outils qui veulent modifier d’autres chemins de ton HOME ou
-  un dépôt en dehors de `work/` échoueront.
+  les écrire. Codex peut aussi écrire dans son profil. En réveil, Claude
+  peut écrire dans les dossiers d’activité de son profil (`projects/`,
+  `debug/`, `session-env/`, `sessions/`, `todos/` et `tasks/`).
+  Les réglages utilisateur et les fichiers de connexion de Claude restent
+  en lecture seule. La connexion interactive via `bot login` peut mettre à
+  jour le profil dédié. Si Claude demande une nouvelle authentification,
+  reconnecte le profil avant le prochain réveil.
+- Lors d’un réveil Claude protégé, le lanceur charge les réglages utilisateur
+  avec `--setting-sources user`. Pour des permissions ou des réglages propres
+  au bot, place-les dans `claude-settings.json` à côté de `bot.json`.
+  Le lanceur charge ce fichier s’il existe. Déplace dans ce fichier les
+  réglages de projet ou locaux dont le bot a besoin.
 - Ce périmètre d’écriture ne cache pas les fichiers lisibles, ne bloque pas
   le réseau et ne constitue pas un cloisonnement entre utilisateurs.
   Ne donne pas au compte de service accès à tes fichiers ni à un autre
@@ -289,7 +342,10 @@ pas embarqué dans Botinuum : s’il doit fonctionner PC éteint, installe
 Botinuum et le moteur sur une machine qui reste allumée. Le même appel CLI
 fonctionne aussi dans un service ou un timer systemd.
 
-**Sur événement :** un script ou service de confiance sur l’hôte appelle
+**Sur événement :** Botinuum avertit sur stderr quand un événement lance
+un bot en profil partagé. Ce bot utilise les outils et réglages habituels
+de l’utilisateur. Choisis un profil dédié pour les événements externes.
+Un script ou service de confiance sur l’hôte appelle
 `bot wake` avec le nom configuré et un ID externe stable. L’ID est traité
 comme une donnée, pas comme une consigne. `--event-data fichier.json` permet
 de transmettre un petit objet JSON (16 Kio maximum), séparé de la consigne
@@ -370,3 +426,7 @@ d’un vrai modèle, ni le cron ou la connexion SSH de ton poste.
 cargo build --locked
 python3 tests/codex_smoke.py target/debug/botinuum
 ```
+
+## Licence
+
+[MIT](LICENSE).

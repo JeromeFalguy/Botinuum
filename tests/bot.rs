@@ -213,7 +213,7 @@ fn explicit_reset_archives_failed_start_and_retries_with_a_new_id() {
 }
 
 #[test]
-fn claude_receives_only_the_scoped_todo_allow_rules() {
+fn claude_receives_only_the_scoped_todo_and_memory_allow_rules() {
     let a = TestBot::new();
     let fixture = a.temp.path().join("claude");
     let script = fs::read_to_string(&fixture).unwrap();
@@ -230,7 +230,7 @@ printf '%s' "$6" >"#,
     succeeded(a.run().output().unwrap());
     assert_eq!(
         a.observed("allowed"),
-        "mcp__botinuum_todo__add,mcp__botinuum_todo__list,mcp__botinuum_todo__show,mcp__botinuum_todo__note,mcp__botinuum_todo__done,mcp__botinuum_todo__reopen"
+        "mcp__botinuum_todo__add,mcp__botinuum_todo__list,mcp__botinuum_todo__show,mcp__botinuum_todo__note,mcp__botinuum_todo__done,mcp__botinuum_todo__reopen,Edit(/MEMORY.md),Write(/MEMORY.md)"
     );
     let cfg: Value = serde_json::from_str(&a.observed("mcp-config")).unwrap();
     let server = &cfg["mcpServers"]["botinuum_todo"];
@@ -239,6 +239,8 @@ printf '%s' "$6" >"#,
         server["args"],
         serde_json::json!(["--db", a.db, "--bot", "revue", "todo-mcp"])
     );
+    fs::remove_file(a.bot.join("MEMORY.md")).unwrap();
+    succeeded(a.run().output().unwrap());
 }
 
 #[test]
@@ -356,10 +358,12 @@ while IFS= read -r line; do
       *'"method":"initialized"'*) ;;
       *'"method":"thread/start"'*)
         case "$line" in *'"developerInstructions"'*'[Contexte Botinuum]'*) ;; *) exit 91;; esac
+        printf '%s\n' "$line" > "$TEST_OBSERVED.codex-params"
         printf '%s\n' PAPRIKA > "$TEST_OBSERVED.codex-mission"
         printf '{"id":2,"result":{"thread":{"id":"%s"}}}\n' "$id" ;;
       *'"method":"thread/resume"'*)
         case "$line" in *'"threadId":"'"$id"'"'*) ;; *) exit 92;; esac
+        printf '%s\n' "$line" > "$TEST_OBSERVED.codex-params"
         printf '%s\n' CUMIN > "$TEST_OBSERVED.codex-mission"
         printf '{"id":2,"result":{"thread":{"id":"%s"}}}\n' "$id" ;;
       *'"method":"turn/start"'*)
@@ -382,11 +386,28 @@ done
             .args(["--prompt", "Réveil de test"]);
         c
     };
+    let params = || {
+        let request: Value = serde_json::from_str(&a.observed("codex-params")).unwrap();
+        request["params"].clone()
+    };
+    let config = dir.join("bot.json");
+    let set_network = |setting: Option<bool>| {
+        let mut bot_config = serde_json::json!({"id":"codex-revue","agent":"codex"});
+        if let Some(setting) = setting {
+            bot_config["codexNetworkAccess"] = setting.into();
+        }
+        fs::write(&config, serde_json::to_vec(&bot_config).unwrap()).unwrap();
+    };
+    let network_key = "sandbox_workspace_write.network_access";
+    set_network(Some(true));
     fs::write(dir.join("SOUL.md"), "PAPRIKA").unwrap();
     assert_eq!(
         succeeded(run().output().unwrap()),
         "Réponse Codex simulée\n"
     );
+    assert_eq!(params()["config"][network_key], true);
+    assert_eq!(params()["sandbox"], "workspace-write");
+    assert_eq!(params()["approvalPolicy"], "never");
     let state = fs::read(dir.join("state.json")).unwrap();
     let state_json: Value = serde_json::from_slice(&state).unwrap();
     assert_eq!(state_json["agent"], "codex");
@@ -395,13 +416,16 @@ done
         "12345678-9abc-4def-8123-456789abcdef"
     );
     fs::write(dir.join("SOUL.md"), "CUMIN").unwrap();
+    set_network(None);
     succeeded(run().output().unwrap());
+    assert!(params().get("config").is_none());
+    set_network(Some(false));
     failed(
         run().env("TEST_FAILURE", "1").output().unwrap(),
         "Codex a signalé un échec",
     );
+    assert_eq!(params()["config"][network_key], false);
     assert_eq!(fs::read(dir.join("state.json")).unwrap(), state);
-    let config = dir.join("bot.json");
     fs::write(config, r#"{"id":"codex-revue","agent":"claude"}"#).unwrap();
     failed(run().output().unwrap(), "moteur");
 }
@@ -431,10 +455,9 @@ fn scheduled_wakes_skip_without_model_and_event_replays_do_not_start_twice() {
     assert!(!a.bot.join("state.json").exists());
     assert!(!a.temp.path().join("observed.flag").exists());
     fs::write(a.bot.join("ready"), "").unwrap();
-    assert_eq!(
-        parse(succeeded(wake("matin").output().unwrap()))["status"],
-        "succeeded"
-    );
+    let scheduled = wake("matin").output().unwrap();
+    assert!(scheduled.stderr.is_empty());
+    assert_eq!(parse(succeeded(scheduled))["status"], "succeeded");
     assert_eq!(a.observed("flag"), "--system-prompt-file");
     assert!(
         a.observed("prompt")
@@ -447,9 +470,9 @@ fn scheduled_wakes_skip_without_model_and_event_replays_do_not_start_twice() {
         wake("matin").args(["--event-id", "abc"]).output().unwrap(),
         "--event-id",
     );
-    let first = parse(succeeded(
-        wake("entree").args(["--event-id", "abc"]).output().unwrap(),
-    ));
+    let event = wake("entree").args(["--event-id", "abc"]).output().unwrap();
+    assert!(String::from_utf8_lossy(&event.stderr).contains("profil partagé"));
+    let first = parse(succeeded(event));
     assert_eq!(first["status"], "succeeded");
     let replay = parse(succeeded(
         wake("entree").args(["--event-id", "abc"]).output().unwrap(),

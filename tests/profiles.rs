@@ -17,16 +17,23 @@ id=$9
 cat >/dev/null
 test -f AGENTS.md
 if [ "${10:-}" = "--strict-mcp-config" ]; then
-    test "${11}" = "--mcp-config"
-    test -f "${12}"
+    shift 1
 fi
 if [ "$PWD" = "$(dirname "$PWD")/work" ]; then
+    test "${10:-} ${11:-}" = "--setting-sources user"
+    test "${12:-}" = "--settings"
+    test "${13:-}" = "$(dirname "$PWD")/claude-settings.json"
+    test -f "${13}"
+    touch "$CLAUDE_CONFIG_DIR/projects/session-observed"
     if (echo changed > ../SOUL.md) 2>/dev/null; then exit 15; fi
     if (echo changed > ../bot.json) 2>/dev/null; then exit 16; fi
     if (echo changed > ../state.json) 2>/dev/null; then exit 17; fi
     if (touch ../runs/forged.json) 2>/dev/null; then exit 18; fi
     if (mv ../runs ../renamed-runs) 2>/dev/null; then exit 19; fi
+    shift 4
 fi
+test "${10:-}" = "--mcp-config"
+test -f "${11}"
 echo learned >> MEMORY.md
 printf '%s\n' "$HOME" "${CLAUDE_CONFIG_DIR:-}" "${ANTHROPIC_API_KEY:-}" "$mode" > observed
 printf '{"type":"result","is_error":false,"session_id":"%s","result":"ok"}\n' "$id"
@@ -92,6 +99,9 @@ fn exercise(profile: &str, protect: bool) {
         init.arg("--no-protect-control");
     }
     ok(init.arg("--dir").arg(&bot).output().unwrap());
+    if protect {
+        fs::write(bot.join("claude-settings.json"), "{}").unwrap();
+    }
     let run = || {
         cli(root)
             .args(["bot", "run", "--prompt", "test", "--dir"])
@@ -140,6 +150,13 @@ fn exercise(profile: &str, protect: bool) {
         assert_eq!(values[2], "fake-test-key");
     }
     assert_eq!(values[3], "--resume");
+    if protect {
+        assert!(
+            Path::new(values[1])
+                .join("projects/session-observed")
+                .is_file()
+        );
+    }
     assert_eq!(fs::read_dir(bot.join("runs")).unwrap().count(), 2);
 
     let config_file = bot.join("bot.json");

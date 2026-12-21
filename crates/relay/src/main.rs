@@ -60,6 +60,9 @@ fn run(cli: Cli) -> Result<()> {
         libc::umask(0o077);
     }
     let config = Config::load(&cli.config, matches!(cli.command, Mode::Serve { .. }))?;
+    if matches!(cli.command, Mode::Serve { .. } | Mode::Worker { .. }) {
+        config.warn_shared_routes();
+    }
     queue::init(&config.spool)?;
     match cli.command {
         Mode::Serve { port } => tokio::runtime::Builder::new_current_thread()
