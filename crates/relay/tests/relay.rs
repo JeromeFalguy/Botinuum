@@ -322,6 +322,12 @@ printf '{"type":"result","is_error":false,"session_id":"%s","result":"Simulation
             .output()
             .unwrap();
         assert!(o.status.success(), "{:?}", o);
+        if core.is_some() {
+            assert!(
+                String::from_utf8_lossy(&o.stderr)
+                    .contains("la route gh vise un bot en profil partagé")
+            );
+        }
     }
     status(json!({"done":5}));
     let payloads = fs::read_to_string(seen).unwrap();

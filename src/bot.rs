@@ -38,7 +38,7 @@ pub enum BotCommand {
         agent: Agent,
         #[arg(long, value_enum, default_value_t = Profile::Shared)]
         profile: Profile,
-        /// Limiter les écritures du moteur à son profil et à work/ (Linux/WSL2).
+        /// Limiter les écritures du moteur à work/ et aux chemins nécessaires du profil (Linux/WSL2).
         #[arg(long, conflicts_with = "no_protect_control")]
         protect_control: bool,
         /// Désactiver explicitement la protection par défaut du profil dédié.
@@ -116,6 +116,7 @@ struct BotConfig {
     profile: Profile,
     #[serde(default)]
     protect_control: bool,
+    codex_network_access: Option<bool>,
     #[serde(default)]
     triggers: BTreeMap<String, ops::Trigger>,
 }
@@ -278,6 +279,9 @@ fn load_config(dir: &Path) -> Result<BotConfig> {
     if !valid_bot_name(&config.id) {
         return Err("ID de bot invalide dans bot.json.".into());
     }
+    if config.codex_network_access.is_some() && config.agent != Agent::Codex {
+        return Err("codexNetworkAccess est réservé aux bots Codex.".into());
+    }
     Ok(config)
 }
 fn load_session(dir: &Path, config: &BotConfig) -> Result<Option<Session>> {
@@ -400,7 +404,7 @@ fn login(dir: &Path) -> Result<()> {
     } else {
         dir.clone()
     };
-    let launch = launch::Launch::prepare(&dir, work, &config)?;
+    let launch = launch::Launch::prepare(&dir, work, &config, true)?;
     let status = match config.agent {
         Agent::Claude => launch.command("claude").args(["auth", "login"]).status()?,
         Agent::Codex => launch.command("codex").arg("login").status()?,
@@ -471,7 +475,17 @@ fn preamble_text(dir: &Path, work: &Path, db: &Path, id: &str) -> Result<String>
     if soul.trim().is_empty() {
         return Err("Le fichier SOUL.md est vide.".into());
     }
-    let memory = read_text(&work.join("MEMORY.md"))?;
+    let memory_path = work.join("MEMORY.md");
+    let memory = match read_text(&memory_path) {
+        Err(error)
+            if error
+                .downcast_ref::<std::io::Error>()
+                .is_some_and(|io_error| io_error.kind() == std::io::ErrorKind::NotFound) =>
+        {
+            String::new()
+        }
+        result => result?,
+    };
     let common = if dir == work {
         String::new()
     } else {
@@ -626,31 +640,37 @@ fn wake(dir: &Path, db: Option<&Path>, wake: Wake, json: bool) -> Result<()> {
             Ok(None)
         }
         Ok(true) => {
+            if trigger == "event" && config.profile == Profile::Shared {
+                eprintln!(
+                    "Attention : le bot {} reçoit un événement avec les réglages et outils de son profil partagé. Utilise un profil dédié pour les événements externes.",
+                    config.id
+                );
+            }
             let state_path = dir.join("state.json");
             let result =
-                launch::Launch::prepare(&dir, work, &config).and_then(|launch| {
-                    match config.agent {
-                        Agent::Claude => {
-                            let s = session.get_or_insert_with(|| Session {
-                                bot_id: config.id.clone(),
-                                agent: config.agent,
-                                profile: config.profile,
-                                protect_control: config.protect_control,
-                                session_id: Uuid::new_v4(),
-                                system_prompt_mode: config.system_prompt_mode,
-                            });
-                            run_claude(&dir, &launch, &db, &config, s, resume, message)
-                        }
-                        Agent::Codex => codex::run(
-                            &dir,
-                            &launch,
-                            &db,
-                            &config,
-                            &state_path,
-                            &mut session,
-                            message,
-                        ),
+                launch::Launch::prepare(&dir, work, &config, false).and_then(|launch| match config
+                    .agent
+                {
+                    Agent::Claude => {
+                        let s = session.get_or_insert_with(|| Session {
+                            bot_id: config.id.clone(),
+                            agent: config.agent,
+                            profile: config.profile,
+                            protect_control: config.protect_control,
+                            session_id: Uuid::new_v4(),
+                            system_prompt_mode: config.system_prompt_mode,
+                        });
+                        run_claude(&dir, &launch, &db, &config, s, resume, message)
                     }
+                    Agent::Codex => codex::run(
+                        &dir,
+                        &launch,
+                        &db,
+                        &config,
+                        &state_path,
+                        &mut session,
+                        message,
+                    ),
                 });
             if result.is_err() {
                 status = "failed";
@@ -749,10 +769,25 @@ fn run_claude(
     if config.profile == Profile::Dedicated {
         cmd.arg("--strict-mcp-config");
     }
+    if config.protect_control {
+        cmd.args(["--setting-sources", "user"]);
+        let settings = dir.join("claude-settings.json");
+        match fs::symlink_metadata(&settings) {
+            Ok(metadata) if metadata.is_file() => {
+                cmd.arg("--settings").arg(settings);
+            }
+            Ok(_) => return Err("claude-settings.json doit être un fichier ordinaire.".into()),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => return Err(error.into()),
+        }
+    }
     cmd.arg("--mcp-config")
         .arg(std::path::absolute(mcp_config.path())?)
         .arg("--allowedTools")
-        .arg(todo_mcp::permissions());
+        .arg(format!(
+            "{},Edit(/MEMORY.md),Write(/MEMORY.md)",
+            todo_mcp::permissions()
+        ));
     // Reserve identity before starting the process. A failure never silently forks the conversation.
     if !resume {
         put_json(&state_path, session)?;

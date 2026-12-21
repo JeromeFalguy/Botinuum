@@ -132,6 +132,11 @@ pub(super) fn run(
         "sandbox": "workspace-write",
         "approvalPolicy": "never"
     });
+    if let Some(network_access) = config.codex_network_access {
+        params["config"] = json!({
+            "sandbox_workspace_write.network_access": network_access
+        });
+    }
     let method = if let Some(existing) = session {
         params["threadId"] = json!(existing.session_id);
         "thread/resume"

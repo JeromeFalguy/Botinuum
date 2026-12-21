@@ -1,9 +1,10 @@
 [package]
 name = "botinuum"
-version = "0.7.0"
+version = "0.8.0"
 edition = "2024"
 rust-version = "1.85"
 description = "Une todo locale et persistante par bot"
+license = "MIT"
 
 [dependencies]
 clap = { version = "4.5", features = ["derive", "env", "string"] }

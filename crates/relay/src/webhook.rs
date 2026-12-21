@@ -118,6 +118,42 @@ impl Config {
         Ok(cfg)
     }
 
+    pub fn warn_shared_routes(&self) {
+        use std::io::Read;
+
+        for (name, route) in &self.routes {
+            let path = route.bot_dir.join("bot.json");
+            let config = (|| {
+                if !fs::metadata(&path).ok()?.is_file() {
+                    return None;
+                }
+                let mut bytes = Vec::new();
+                fs::File::open(&path)
+                    .ok()?
+                    .take(65_537)
+                    .read_to_end(&mut bytes)
+                    .ok()?;
+                if bytes.len() > 65_536 {
+                    return None;
+                }
+                serde_json::from_slice::<Value>(&bytes).ok()
+            })();
+            if config
+                .as_ref()
+                .and_then(Value::as_object)
+                .is_some_and(|config| {
+                    config
+                        .get("profile")
+                        .is_none_or(|profile| profile == "shared")
+                })
+            {
+                eprintln!(
+                    "Attention : la route {name} vise un bot en profil partagé. Utilise un profil dédié pour les événements externes."
+                );
+            }
+        }
+    }
+
     pub fn secret_envs(&self) -> impl Iterator<Item = &str> {
         self.routes.values().map(|r| r.secret_env.as_str())
     }

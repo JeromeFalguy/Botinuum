@@ -30,7 +30,12 @@ fn engine_home(agent: Agent) -> (&'static str, &'static str) {
 }
 
 impl Launch {
-    pub(super) fn prepare(root: &Path, work: PathBuf, config: &BotConfig) -> Result<Self> {
+    pub(super) fn prepare(
+        root: &Path,
+        work: PathBuf,
+        config: &BotConfig,
+        #[cfg_attr(not(target_os = "linux"), allow(unused_variables))] for_login: bool,
+    ) -> Result<Self> {
         let (key, default) = engine_home(config.agent);
         let home = if config.profile == Profile::Dedicated {
             let home = child_dir(root, "profile")?;
@@ -69,7 +74,38 @@ impl Launch {
                 profile
             };
             child_dir(&work, "tmp")?;
-            Some(linux::Ruleset::new(&[&work, &profile]).map_err(|e| {
+            let mut writable = vec![work.clone()];
+            if config.agent == Agent::Claude && !for_login {
+                use std::os::unix::fs::DirBuilderExt;
+
+                let config_dir = if home.is_some() {
+                    profile.join(default)
+                } else {
+                    profile
+                };
+                // Wake processes may save transcripts and runtime data. Settings,
+                // credentials and extensions live outside these directories.
+                let mut builder = fs::DirBuilder::new();
+                builder.mode(0o700);
+                for name in [
+                    "projects",
+                    "debug",
+                    "session-env",
+                    "sessions",
+                    "todos",
+                    "tasks",
+                ] {
+                    match builder.create(config_dir.join(name)) {
+                        Ok(()) => {}
+                        Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {}
+                        Err(error) => return Err(error.into()),
+                    }
+                    writable.push(child_dir(&config_dir, name)?);
+                }
+            } else {
+                writable.push(profile);
+            }
+            Some(linux::Ruleset::new(&writable).map_err(|e| {
                 format!("Protection Landlock indisponible (ABI 3 requise sur Linux/WSL2) : {e}")
             })?)
         } else {
@@ -120,7 +156,7 @@ mod linux {
             fd::{AsRawFd, FromRawFd},
             unix::process::CommandExt,
         },
-        path::Path,
+        path::{Path, PathBuf},
         process::Command,
         sync::Arc,
     };
@@ -141,7 +177,7 @@ mod linux {
     pub(super) struct Ruleset(Arc<File>);
 
     impl Ruleset {
-        pub(super) fn new(writable: &[&Path]) -> io::Result<Self> {
+        pub(super) fn new(writable: &[PathBuf]) -> io::Result<Self> {
             // SAFETY: Linux ABI, no pointer is dereferenced in the version query.
             let version = unsafe {
                 libc::syscall(
@@ -175,17 +211,17 @@ mod linux {
             // SAFETY: successful create_ruleset returns a fresh owned, close-on-exec fd.
             let ruleset = Self(Arc::new(unsafe { File::from_raw_fd(fd as libc::c_int) }));
             for path in writable {
-                ruleset.allow(path, ALL_WRITES)?;
+                ruleset.allow(path, ALL_WRITES, libc::O_DIRECTORY)?;
             }
-            ruleset.allow(Path::new("/dev/null"), WRITE_FILE | TRUNCATE)?;
+            ruleset.allow(Path::new("/dev/null"), WRITE_FILE | TRUNCATE, 0)?;
             Ok(ruleset)
         }
 
-        fn allow(&self, path: &Path, access: u64) -> io::Result<()> {
+        fn allow(&self, path: &Path, access: u64, flags: libc::c_int) -> io::Result<()> {
             use std::os::unix::fs::OpenOptionsExt;
             let file = std::fs::OpenOptions::new()
                 .read(true)
-                .custom_flags(libc::O_PATH)
+                .custom_flags(libc::O_PATH | libc::O_NOFOLLOW | flags)
                 .open(path)?;
             let rule = PathRule {
                 access,
