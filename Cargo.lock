@@ -127,7 +127,7 @@ dependencies = [
 
 [[package]]
 name = "botinuum"
-version = "0.7.0"
+version = "0.8.0"
 dependencies = [
  "clap",
  "fs2",
@@ -143,7 +143,7 @@ dependencies = [
 
 [[package]]
 name = "botinuum-relay"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "axum",
  "base64",
