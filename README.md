@@ -239,17 +239,30 @@ continuent de s’appliquer. Pour Codex, configure les extensions dans
 
 **Protection des écritures.** Le profil dédié active `"protectControl": true`
 à la création ; le profil partagé peut l’activer aussi avec
-`bot init --protect-control`. Il faut un noyau Linux/WSL2 qui expose
-Landlock ABI 3 ou plus (noyau amont 6.2+, avec Landlock activé). Si le noyau
-refuse la protection, le moteur ne démarre pas. Pour un essai local en
-connaissance de cause, `--no-protect-control` à la création désactive cette
-protection, sans fusionner les profils.
+`bot init --protect-control`. Il faut un noyau Linux/WSL2 avec Landlock
+activé. À partir de l’ABI 3 (noyau amont 6.2+), Landlock protège aussi les
+troncatures. Avec l’ABI 1 ou 2, Botinuum complète Landlock par un filtre
+seccomp sur x86_64 et aarch64 little-endian. Le mode sélectionné s’affiche
+sur stderr. Si le noyau refuse d’appliquer la protection, le moteur ne
+démarre pas. Pour un essai local en connaissance de cause,
+`--no-protect-control` à la création désactive cette protection.
 
-Vérifie le noyau avec `uname -r` avant de créer un bot protégé. Sous WSL,
-si la version est antérieure à 6.2, lance `wsl --update` depuis PowerShell.
-Après avoir terminé le travail en cours dans les distributions, lance
-`wsl --shutdown`, rouvre Ubuntu et vérifie à nouveau `uname -r`.
-Le test ci-dessous vérifie que le noyau fournit réellement l’ABI 3.
+Le mode de compatibilité prend en charge les noyaux WSL 5.15 qui
+exposent Landlock ABI 1. Il a deux conséquences sur les écritures.
+
+- Avec l’ABI 1, un renommage ou un lien entre deux dossiers renvoie
+  `EXDEV`, y compris entre deux sous-dossiers de `work/`. Les
+  renommages dans un même dossier fonctionnent. Avec l’ABI 2,
+  les déplacements permis par Landlock fonctionnent.
+- Avec l’ABI 1 ou 2, `truncate(chemin)` et les ouvertures en lecture seule
+  avec troncature sont refusés, même dans `work/`. Les écritures avec
+  troncature, `ftruncate` sur un descripteur inscriptible, SQLite et
+  les redirections shell continuent de fonctionner.
+
+Vérifie la version du noyau avec `uname -r`. Sous WSL, pour obtenir
+un noyau plus récent, lance `wsl --update` depuis PowerShell. Après
+avoir terminé le travail dans les distributions, lance `wsl --shutdown`,
+rouvre Ubuntu et vérifie à nouveau `uname -r`.
 
 - En mode protégé, l’agent travaille dans `work/` (mémoire, fichiers de
   travail, todo `work/items.sqlite` et dossier temporaire). Le pré-check
@@ -283,10 +296,10 @@ BOTINUUM_REQUIRE_LANDLOCK=1 cargo test --locked --test profiles \
   shared_and_dedicated_profiles_protect_control_or_fail_closed -- --nocapture
 ```
 
-Le test lance un Claude simulé : il vérifie que la mission, la configuration,
-l’état et les journaux sont protégés, sans empêcher les écritures dans
-`work/`. Teste ensuite la connexion et deux réveils réels avec ton moteur
-avant d’activer un cron.
+Le test lance un Claude simulé et affiche le mode actif. Il vérifie que
+la mission, la configuration, l’état et les journaux sont protégés et que
+les écritures dans `work/` fonctionnent. Teste ensuite la connexion et
+deux réveils réels avec ton moteur avant d’activer un cron.
 
 ## Mission et prompt système
 

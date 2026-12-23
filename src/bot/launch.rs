@@ -6,6 +6,9 @@ use std::{
     process::Command,
 };
 
+#[cfg(target_os = "linux")]
+mod seccomp;
+
 pub(super) struct Launch {
     pub(super) work: PathBuf,
     home: Option<PathBuf>,
@@ -105,9 +108,10 @@ impl Launch {
             } else {
                 writable.push(profile);
             }
-            Some(linux::Ruleset::new(&writable).map_err(|e| {
-                format!("Protection Landlock indisponible (ABI 3 requise sur Linux/WSL2) : {e}")
-            })?)
+            let ruleset = linux::Ruleset::new(&writable)
+                .map_err(|e| format!("Protection Landlock indisponible : {e}"))?;
+            ruleset.report_mode();
+            Some(ruleset)
         } else {
             None
         };
@@ -149,6 +153,7 @@ impl Launch {
 
 #[cfg(target_os = "linux")]
 mod linux {
+    use super::seccomp;
     use std::{
         fs::File,
         io,
@@ -161,12 +166,16 @@ mod linux {
         sync::Arc,
     };
 
+    #[cfg(test)]
+    mod tests;
+
     const VERSION: libc::c_uint = 1;
     const PATH_BENEATH: libc::c_int = 1;
     const WRITE_FILE: u64 = 1 << 1;
+    const REFER: u64 = 1 << 13;
     const TRUNCATE: u64 = 1 << 14;
-    // WRITE_FILE and all directory mutation rights from Landlock ABI 3.
-    const ALL_WRITES: u64 = WRITE_FILE | (((1 << 15) - 1) & !((1 << 4) - 1));
+    // WRITE_FILE, REMOVE_* and MAKE_* are available starting with ABI 1.
+    const ABI_1_WRITES: u64 = WRITE_FILE | ((REFER - 1) & !((1 << 4) - 1));
 
     #[repr(C, packed)]
     struct PathRule {
@@ -174,7 +183,11 @@ mod linux {
         parent: libc::c_int,
     }
 
-    pub(super) struct Ruleset(Arc<File>);
+    pub(super) struct Ruleset {
+        fd: Arc<File>,
+        abi: libc::c_long,
+        filter: Option<seccomp::Filter>,
+    }
 
     impl Ruleset {
         pub(super) fn new(writable: &[PathBuf]) -> io::Result<Self> {
@@ -190,17 +203,28 @@ mod linux {
             if version == -1 {
                 return Err(io::Error::last_os_error());
             }
-            if version < 3 {
+            if version < 1 {
                 return Err(io::Error::new(
                     io::ErrorKind::Unsupported,
-                    "ABI Landlock inférieure à 3",
+                    "Aucune ABI Landlock disponible.",
                 ));
             }
-            // SAFETY: the ABI 3 ruleset starts with exactly one u64 handled_access_fs.
+            Self::for_abi(writable, version)
+        }
+
+        fn for_abi(writable: &[PathBuf], abi: libc::c_long) -> io::Result<Self> {
+            let access = ABI_1_WRITES
+                | match abi {
+                    1 => 0,
+                    2 => REFER,
+                    _ => REFER | TRUNCATE,
+                };
+            let filter = (abi < 3).then(seccomp::Filter::new).transpose()?;
+            // SAFETY: handled_access_fs is the first u64 of the ruleset on all supported ABIs.
             let fd = unsafe {
                 libc::syscall(
                     libc::SYS_landlock_create_ruleset,
-                    &ALL_WRITES as *const u64,
+                    &access as *const u64,
                     size_of::<u64>(),
                     0u32,
                 )
@@ -209,12 +233,25 @@ mod linux {
                 return Err(io::Error::last_os_error());
             }
             // SAFETY: successful create_ruleset returns a fresh owned, close-on-exec fd.
-            let ruleset = Self(Arc::new(unsafe { File::from_raw_fd(fd as libc::c_int) }));
+            let fd = Arc::new(unsafe { File::from_raw_fd(fd as libc::c_int) });
+            let ruleset = Self { fd, abi, filter };
             for path in writable {
-                ruleset.allow(path, ALL_WRITES, libc::O_DIRECTORY)?;
+                ruleset.allow(path, access, libc::O_DIRECTORY)?;
             }
-            ruleset.allow(Path::new("/dev/null"), WRITE_FILE | TRUNCATE, 0)?;
+            ruleset.allow(Path::new("/dev/null"), access & (WRITE_FILE | TRUNCATE), 0)?;
             Ok(ruleset)
+        }
+
+        pub(super) fn report_mode(&self) {
+            let mode = if self.filter.is_some() {
+                "+ seccomp"
+            } else {
+                "(mode natif)"
+            };
+            eprintln!(
+                "Protection des écritures : Landlock ABI {} {mode}.",
+                self.abi
+            );
         }
 
         fn allow(&self, path: &Path, access: u64, flags: libc::c_int) -> io::Result<()> {
@@ -231,7 +268,7 @@ mod linux {
             if unsafe {
                 libc::syscall(
                     libc::SYS_landlock_add_rule,
-                    self.0.as_raw_fd(),
+                    self.fd.as_raw_fd(),
                     PATH_BENEATH,
                     &rule as *const PathRule,
                     0u32,
@@ -244,7 +281,8 @@ mod linux {
         }
 
         pub(super) fn apply_on_exec(&self, cmd: &mut Command) {
-            let fd = Arc::clone(&self.0);
+            let fd = Arc::clone(&self.fd);
+            let filter = self.filter;
             // SAFETY: only async-signal-safe syscalls and errno reads in the child.
             unsafe {
                 cmd.pre_exec(move || {
@@ -253,6 +291,9 @@ mod linux {
                             == -1
                     {
                         return Err(io::Error::last_os_error());
+                    }
+                    if let Some(filter) = filter {
+                        filter.install()?;
                     }
                     Ok(())
                 });
