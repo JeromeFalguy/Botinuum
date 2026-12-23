@@ -120,6 +120,11 @@ fn exercise(profile: &str, protect: bool) {
         eprintln!("Ce noyau ne fournit pas Landlock ; refus avant le lancement vérifié.");
         return;
     }
+    if protect {
+        let stderr = String::from_utf8_lossy(&first.stderr);
+        assert!(stderr.contains("Protection des écritures : Landlock ABI "));
+        eprint!("{stderr}");
+    }
     ok(first);
     ok(run());
     let work = if protect {
