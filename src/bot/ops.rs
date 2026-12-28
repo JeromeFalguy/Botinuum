@@ -112,7 +112,11 @@ pub(super) fn inspect(dir: &Path, config: &BotConfig) -> Result<Value> {
         "running"
     } else if latest.as_ref().is_some_and(|r| r.status == "running") {
         "interrupted"
-    } else if session_id.is_some() {
+    } else if session_id.is_some()
+        || latest
+            .as_ref()
+            .is_some_and(|r| r.thread != "main" && r.session_id.is_some())
+    {
         "idle"
     } else {
         "new"

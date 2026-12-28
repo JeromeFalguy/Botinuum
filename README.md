@@ -133,7 +133,7 @@ ID et statut, pas les messages ; les conversations restent chez Claude Code.
 Les droits et approbations sont ceux de Claude Code : les consignes du bot
 ne sont pas un contrôle d’accès.
 
-Un lancement concurrent dans le même dossier est refusé. Exécuter le bot avec un modèle utilise ton accès Claude habituel.
+Un réveil concurrent dans le même dossier est refusé. Pour envoyer un message en attente, utilise `bot chat send` (voir ci-dessous). Exécuter le bot avec un modèle utilise ton accès Claude habituel.
 
 ## Lancer un bot Codex
 
@@ -161,7 +161,7 @@ par CUMIN. Conserve le même utilisateur et le même `CODEX_HOME` pour retrouver
 l’historique géré par Codex.
 
 Botinuum utilise [Codex App Server](https://learn.chatgpt.com/docs/app-server)
-en JSON-RPC local (stdio, aucun port réseau). À la création, une consigne
+en JSON-RPC local (stdio, aucun port réseau). À la création et à la reprise des réveils, une consigne
 `developerInstructions` indique comment traiter le contexte du réveil. Botinuum
 transmet la mission, la mémoire et la description de la todo dans un bloc
 actualisé à chaque tour, distinct de la demande. Ce bloc n’est pas le prompt
@@ -194,8 +194,92 @@ Pour régler l’accès bot par bot, ajoute `"codexNetworkAccess": true` ou
 `false` à son `bot.json`. Ce champ prime sur la valeur du profil à la
 création et à la reprise de la session. En son absence, la configuration
 du profil s’applique. Le sandbox reste en `workspace-write` avec les
-approbations désactivées. Ce réglage concerne les commandes du bot. La
+approbations désactivées pour les réveils automatiques. Dans le terminal natif, Codex peut demander une approbation à l’utilisateur. Ce réglage concerne les commandes du bot. La
 connexion de Codex à son fournisseur de modèle est distincte.
+
+## Conversations natives et fils par tâche
+
+`bot chat open` ouvre **le vrai terminal Claude Code ou Codex**, avec le
+même dossier de travail, profil, mission, mémoire et protection que les
+réveils. Aucune nouvelle interface ni runtime d'agent. Le moteur gère les
+pièces jointes, le transcript et les demandes de permission.
+
+```bash
+botinuum bot chat open --dir "$BOT"                       # fil principal
+botinuum bot chat new --dir "$BOT" --name audit
+botinuum bot chat open --dir "$BOT" --thread audit        # fil de travail distinct
+botinuum bot chat list --dir "$BOT" --json
+botinuum bot history --dir "$BOT" --thread audit --json
+botinuum bot run --dir "$BOT" --thread audit --prompt "Relis le résultat"
+botinuum bot chat archive --dir "$BOT" --thread audit
+botinuum bot chat reopen --dir "$BOT" --thread audit
+botinuum bot chat open --dir "$BOT" --thread audit        # même conversation
+```
+
+- Les bots existants conservent leur `state.json` pour le fil `main`.
+  Les autres fils ont un identifiant indépendant dans
+  `chats/<nom>/state.json` ; chacun partage SOUL, MEMORY, todo et profil.
+  La configuration des déclencheurs continue à pointer sur `main` (le
+  choix du fil par déclencheur appartient au chantier automatisations).
+- Aucun historique n'est supprimé par l'archivage. Un fil archivé doit être
+  rouvert avant de recevoir de nouveaux messages ; `bot reset-session
+  --thread audit --expect ID` permet, distinctement, de repartir d'une
+  nouvelle session si une session est irrécupérable.
+- La première ouverture Codex prépare un thread persistant via App Server,
+  vérifie son ID depuis un second processus, puis ouvre `codex resume ID`,
+  sans tour artificiel ni modèle appelé au démarrage. Claude réserve un ID ;
+  quitter un chat neuf sans envoyer de message ne laisse pas de session vide.
+  Les versions de référence sont Claude Code 2.1.353 et Codex CLI 0.149.0.
+- Botinuum ne pilote pas les raccourcis natifs. Dans Claude (2.1.275+),
+  `Entrée` met le message en attente, `Ctrl+Entrée` le transmet
+  immédiatement quand le moteur le permet (ou interrompt et envoie après),
+  `Échap` interrompt le tour. Dans Codex 0.149, `Tab` met en file et
+  `Entrée` demande une relance au tour actif ; `Échap` interrompt.
+  Voir les [contrôles Claude](https://code.claude.com/docs/en/interactive-mode)
+  et les indications de la version de Codex installée. Les politiques
+  natives et les restrictions Landlock restent actives. Les réveils
+  non interactifs ne demandent ni ne devinent les approbations humaines.
+- Utilise `bot chat new/open` pour changer de fil et non les commandes
+  moteur `/clear`, `/new` ou `/resume` vers un autre UUID : Botinuum garde
+  l'identifiant de la conversation ouverte. Ne détache pas une conversation
+  du processus natif en cours. Les contrôles natifs de relance et d'arrêt
+  restent locaux au terminal ; une session headless ne possède pas de
+  terminal interactif.
+
+### Messages en attente (sans nouveau daemon)
+
+```bash
+botinuum bot chat send --dir "$BOT" --prompt "Vérifie les tests" --json
+botinuum bot chat send --dir "$BOT" --thread audit --prompt "Résumé" --json
+botinuum bot chat queue --dir "$BOT" --json
+botinuum bot chat drain --dir "$BOT"
+botinuum bot chat retry --dir "$BOT" --id ID_DU_MESSAGE_ECHOUE
+```
+
+`chat send` est le parcours d'envoi : si le bot est libre, il traite la
+file FIFO ; s'il est occupé, le message reçoit un ID et le CLI renvoie
+`queued`. Après un réveil headless, la file est traitée avant de libérer
+le verrou (le processus du réveil peut donc rester en cours après son résultat). Pendant une ouverture native, le verrou est gardé **jusqu'à
+la fermeture du terminal** : utilise alors les commandes du terminal pour
+parler immédiatement au fil courant. Les messages externes sont traités
+à sa fermeture. Les bots partagent leur mémoire et un seul tour moteur
+peut s'exécuter à la fois par bot, même si les messages visent des fils
+différents.
+
+Le journal SQLite privé `chat-queue/items.sqlite` conserve les messages,
+leur réponse ou erreur (tronquée à 64 Kio) et leur statut. Attention :
+contrairement à `runs/`, il contient du texte de conversation ; ne le
+partage pas ni ne le versionne. Il est hors de `work/` pour les bots
+protégés. En cas d'arrêt brutal, `chat drain` reprend les messages
+pendants ; un message déjà réservé dont le résultat est inconnu n'est
+**jamais rejoué automatiquement**. `chat retry` en fait une nouvelle
+tentative explicitement, en conservant la trace de l'ancienne.
+Les opérations pourraient déjà avoir eu des effets : vérifie avant de
+relancer. Aucune garantie d'exécution exactement une fois.
+
+`bot run` et `bot wake` gardent leur fonctionnement initial (erreur si
+le verrou est occupé). Les événements de forge ne sont pas ajoutés à la
+file des messages manuels. Les résumés JSON de réveil restent uniques.
 
 ## Choisir un profil : local ou serveur
 
@@ -365,8 +449,9 @@ de transmettre un petit objet JSON (16 Kio maximum), séparé de la consigne
 et omis des journaux Botinuum. Rejouer le même ID sur le même
 déclencheur renvoie `duplicate` après un succès ou un saut ; après un échec,
 il peut être rejoué. Deux réveils du même bot ne tournent pas simultanément.
-Le service appelant doit réessayer si le verrou est pris : pas de file
-d’attente intégrée ni de garantie « exactement une fois » après un crash.
+Le service appelant doit réessayer si le verrou est pris : la file des
+conversations manuelles ne prend pas en charge les événements de forge et
+il n’y a pas de garantie « exactement une fois » après un crash.
 Le cœur n’expose aucun endpoint HTTP. Pour GitHub et GitLab, y compris les
 instances auto-hébergées, voir le [relais HTTP optionnel](relay/README.md).
 
@@ -386,7 +471,7 @@ Pour tester localement, utilise comme notificateur un exécutable qui lit le
 JSON et l’ajoute à un fichier privé. Le script ne notifie ni les réveils
 ignorés ni les doublons. Sans notificateur, le résumé est simplement écrit
 sur stdout. `bot run --json` inclut la réponse du chat pour un appel manuel ;
-elle n’est pas écrite dans l’historique Botinuum.
+elle n’est pas écrite dans `runs/`. Les réponses de `bot chat send` sont conservées séparément dans sa file privée.
 
 ## Recette sur ta machine
 

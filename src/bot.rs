@@ -1,3 +1,6 @@
+mod chat;
+mod chat_queue;
+mod claude_interactive;
 mod codex;
 mod launch;
 mod ops;
@@ -57,6 +60,13 @@ pub enum BotCommand {
         /// Identifiant actif affiché par bot status, à confirmer explicitement.
         #[arg(long)]
         expect: Uuid,
+        #[arg(long, default_value = "main")]
+        thread: String,
+    },
+    /// Ouvrir et gérer les conversations persistantes du bot.
+    Chat {
+        #[command(subcommand)]
+        command: chat::ChatCommand,
     },
     /// Réveiller le bot manuellement.
     Run {
@@ -64,6 +74,8 @@ pub enum BotCommand {
         dir: PathBuf,
         #[arg(long)]
         prompt: String,
+        #[arg(long, default_value = "main")]
+        thread: String,
         #[arg(long)]
         json: bool,
     },
@@ -99,6 +111,9 @@ pub enum BotCommand {
     History {
         #[arg(long, default_value = ".")]
         dir: PathBuf,
+        /// Fil à afficher (par défaut : tous).
+        #[arg(long)]
+        thread: Option<String>,
         #[arg(long, default_value_t = 20, value_parser = clap::value_parser!(u32).range(1..=1000))]
         limit: u32,
         #[arg(long)]
@@ -161,6 +176,8 @@ struct Session {
 struct Run {
     id: Uuid,
     trigger: String,
+    #[serde(default = "chat::main_thread")]
+    thread: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     trigger_name: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -199,8 +216,18 @@ pub fn execute(command: BotCommand, db: Option<&Path>) -> Result<()> {
             protect_control || (profile == Profile::Dedicated && !no_protect_control),
         ),
         BotCommand::Login { dir } => login(&dir),
-        BotCommand::ResetSession { dir, expect } => reset_session(&dir, expect),
-        BotCommand::Run { dir, prompt, json } => wake(&dir, db, Wake::Manual(prompt), json),
+        BotCommand::ResetSession {
+            dir,
+            expect,
+            thread,
+        } => reset_session(&dir, expect, &thread),
+        BotCommand::Chat { command } => chat::execute(command, db),
+        BotCommand::Run {
+            dir,
+            prompt,
+            thread,
+            json,
+        } => wake(&dir, db, Wake::Manual(prompt), &thread, json),
         BotCommand::Wake {
             dir,
             trigger,
@@ -215,6 +242,7 @@ pub fn execute(command: BotCommand, db: Option<&Path>) -> Result<()> {
                 event_id,
                 event_data,
             },
+            "main",
             json,
         ),
         BotCommand::List { root, json } => {
@@ -244,10 +272,19 @@ pub fn execute(command: BotCommand, db: Option<&Path>) -> Result<()> {
             }
             Ok(())
         }
-        BotCommand::History { dir, limit, json } => {
+        BotCommand::History {
+            dir,
+            thread,
+            limit,
+            json,
+        } => {
             load_config(&dir)?;
+            if let Some(name) = &thread {
+                chat::state_path(&dir, name, true)?;
+            }
             let runs: Vec<_> = ops::history(&dir)?
                 .into_iter()
+                .filter(|run| thread.as_ref().is_none_or(|name| run.thread == *name))
                 .take(limit as usize)
                 .collect();
             if json {
@@ -255,8 +292,8 @@ pub fn execute(command: BotCommand, db: Option<&Path>) -> Result<()> {
             } else {
                 for run in runs {
                     println!(
-                        "{} {} {} {}",
-                        run.started_at_unix, run.id, run.trigger, run.status
+                        "{} {} {} {} {}",
+                        run.started_at_unix, run.id, run.thread, run.trigger, run.status
                     );
                 }
             }
@@ -285,9 +322,12 @@ fn load_config(dir: &Path) -> Result<BotConfig> {
     Ok(config)
 }
 fn load_session(dir: &Path, config: &BotConfig) -> Result<Option<Session>> {
-    let path = dir.join("state.json");
-    let session: Session = match fs::symlink_metadata(&path) {
-        Ok(_) => read_json(&path)?,
+    load_session_at(&dir.join("state.json"), config)
+}
+fn load_session_at(path: &Path, config: &BotConfig) -> Result<Option<Session>> {
+    let session: Session = match fs::symlink_metadata(path) {
+        Ok(m) if m.is_file() => read_json(path)?,
+        Ok(_) => return Err("Le fichier de session doit être ordinaire.".into()),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
         Err(e) => return Err(e.into()),
     };
@@ -415,22 +455,47 @@ fn login(dir: &Path) -> Result<()> {
     Ok(())
 }
 
-fn run_lock(dir: &Path) -> Result<File> {
-    let lock = fs::OpenOptions::new()
-        .read(true)
-        .write(true)
-        .create(true)
-        .truncate(false)
-        .open(dir.join(".run.lock"))?;
-    FileExt::try_lock_exclusive(&lock).map_err(|e|format!("Bot indisponible : un réveil est déjà en cours ou le verrou n’est pas accessible ({e})."))?;
-    Ok(lock)
+fn try_run_lock(dir: &Path) -> Result<Option<File>> {
+    let path = dir.join(".run.lock");
+    let mut options = fs::OpenOptions::new();
+    options.read(true).write(true).create(true).truncate(false);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    #[cfg(target_os = "linux")]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.custom_flags(libc::O_NOFOLLOW);
+    }
+    match fs::symlink_metadata(&path) {
+        Ok(m) if !m.is_file() => {
+            return Err("Le verrou d'exécution doit être un fichier ordinaire.".into());
+        }
+        Ok(_) => {}
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => return Err(e.into()),
+    }
+    let lock = options.open(path)?;
+    match FileExt::try_lock_exclusive(&lock) {
+        Ok(()) => Ok(Some(lock)),
+        Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => Ok(None),
+        Err(e) => Err(format!("Verrou d’exécution inaccessible : {e}.").into()),
+    }
 }
 
-fn reset_session(dir: &Path, expect: Uuid) -> Result<()> {
+fn run_lock(dir: &Path) -> Result<File> {
+    try_run_lock(dir)?.ok_or_else(|| "Bot indisponible : un réveil est déjà en cours.".into())
+}
+
+fn reset_session(dir: &Path, expect: Uuid, thread: &str) -> Result<()> {
     let dir = dir.canonicalize()?;
     let _lock = run_lock(&dir)?;
     let config = load_config(&dir)?;
-    let session = load_session(&dir, &config)?.ok_or("Le bot n’a pas de session active.")?;
+    let state_path = chat::state_path(&dir, thread, true)?;
+    let session =
+        load_session_at(&state_path, &config)?.ok_or("Le fil n’a pas de session active.")?;
     if expect != session.session_id {
         return Err(
             "L’identifiant attendu ne correspond pas à la session active ; rien n’a été modifié."
@@ -438,7 +503,7 @@ fn reset_session(dir: &Path, expect: Uuid) -> Result<()> {
         );
     }
     let archive_name = format!("session-archive-{expect}-{}.json", Uuid::new_v4());
-    fs::rename(dir.join("state.json"), dir.join(&archive_name))?;
+    fs::rename(&state_path, state_path.with_file_name(&archive_name))?;
     println!(
         "Session archivée dans {archive_name}. Le prochain lancement créera une nouvelle conversation."
     );
@@ -512,13 +577,11 @@ fn preamble(dir: &Path, work: &Path, db: &Path, id: &str, mode: PromptMode) -> R
     Ok(f.into_temp_path())
 }
 
-fn wake(dir: &Path, db: Option<&Path>, wake: Wake, json: bool) -> Result<()> {
-    let dir = dir.canonicalize()?;
-    let config = load_config(&dir)?;
+fn work_and_db(dir: &Path, config: &BotConfig, db: Option<&Path>) -> Result<(PathBuf, PathBuf)> {
     let work = if config.protect_control {
-        launch::child_dir(&dir, "work")?
+        launch::child_dir(dir, "work")?
     } else {
-        dir.clone()
+        dir.to_owned()
     };
     let db = match db {
         Some(path) => std::path::absolute(path)?,
@@ -536,6 +599,28 @@ fn wake(dir: &Path, db: Option<&Path>, wake: Wake, json: bool) -> Result<()> {
             );
         }
     }
+    Ok((work, db))
+}
+
+fn wake(dir: &Path, db: Option<&Path>, wake: Wake, thread: &str, json: bool) -> Result<()> {
+    let dir = dir.canonicalize()?;
+    load_config(&dir)?;
+    let lock = run_lock(&dir)?;
+    let result = wake_locked(&dir, db, wake, thread, Some(json));
+    chat::drain_and_unlock(&dir, lock)?;
+    result.map(|_| ())
+}
+
+fn wake_locked(
+    dir: &Path,
+    db: Option<&Path>,
+    wake: Wake,
+    thread: &str,
+    output: Option<bool>,
+) -> Result<Option<String>> {
+    let config = load_config(dir)?;
+    let state_path = chat::state_path(dir, thread, false)?;
+    let (work, db) = work_and_db(dir, &config, db)?;
     let (trigger, name, event_id, message, check, event_data) = match &wake {
         Wake::Manual(prompt) => ("manual", None, None, prompt, None, None),
         Wake::Configured {
@@ -585,25 +670,24 @@ fn wake(dir: &Path, db: Option<&Path>, wake: Wake, json: bool) -> Result<()> {
     if message.trim().is_empty() {
         return Err("Le message de réveil est vide.".into());
     }
-    let _lock = run_lock(&dir)?;
-    let mut session = load_session(&dir, &config)?;
+    let mut session = load_session_at(&state_path, &config)?;
     let resume = session.is_some();
 
     if event_id.is_some() {
-        for run in ops::history(&dir)? {
+        for run in ops::history(dir)? {
             if run.event_id == event_id
                 && run.trigger_name == name
                 && matches!(run.status.as_str(), "succeeded" | "skipped")
             {
-                if json {
+                if output == Some(true) {
                     println!(
                         "{}",
                         serde_json::json!({"status":"duplicate", "run_id":run.id, "bot_id":config.id})
                     );
-                } else {
+                } else if output == Some(false) {
                     println!("Événement déjà traité : {}.", run.id);
                 }
-                return Ok(());
+                return Ok(None);
             }
         }
     }
@@ -616,6 +700,7 @@ fn wake(dir: &Path, db: Option<&Path>, wake: Wake, json: bool) -> Result<()> {
     let mut run = Run {
         id: Uuid::new_v4(),
         trigger: trigger.into(),
+        thread: thread.to_owned(),
         trigger_name: name,
         event_id,
         started_at_unix: started.as_secs(),
@@ -646,9 +731,8 @@ fn wake(dir: &Path, db: Option<&Path>, wake: Wake, json: bool) -> Result<()> {
                     config.id
                 );
             }
-            let state_path = dir.join("state.json");
             let result =
-                launch::Launch::prepare(&dir, work, &config, false).and_then(|launch| match config
+                launch::Launch::prepare(dir, work, &config, false).and_then(|launch| match config
                     .agent
                 {
                     Agent::Claude => {
@@ -660,10 +744,10 @@ fn wake(dir: &Path, db: Option<&Path>, wake: Wake, json: bool) -> Result<()> {
                             session_id: Uuid::new_v4(),
                             system_prompt_mode: config.system_prompt_mode,
                         });
-                        run_claude(&dir, &launch, &db, &config, s, resume, message)
+                        run_claude(dir, &launch, &db, &config, &state_path, s, message)
                     }
                     Agent::Codex => codex::run(
-                        &dir,
+                        dir,
                         &launch,
                         &db,
                         &config,
@@ -678,7 +762,7 @@ fn wake(dir: &Path, db: Option<&Path>, wake: Wake, json: bool) -> Result<()> {
             result.map(Some)
         }
     };
-    run.session_id = if state_is_present(&dir) {
+    run.session_id = if state_path.is_file() {
         session.as_ref().map(|s| s.session_id)
     } else {
         None
@@ -686,7 +770,7 @@ fn wake(dir: &Path, db: Option<&Path>, wake: Wake, json: bool) -> Result<()> {
     run.finished_at_unix = Some(unix_time()?);
     run.status = status.into();
     put_json(&log, &run)?;
-    if json {
+    if output == Some(true) {
         let mut output = serde_json::to_value(&run)?;
         output["bot_id"] = serde_json::json!(config.id);
         if matches!(wake, Wake::Manual(_)) {
@@ -697,13 +781,13 @@ fn wake(dir: &Path, db: Option<&Path>, wake: Wake, json: bool) -> Result<()> {
         println!("{output}");
     }
     let response = result?;
-    if !json {
-        match response {
+    if output == Some(false) {
+        match &response {
             Some(answer) => println!("{answer}"),
             None => println!("Réveil ignoré par le pré-check."),
         }
     }
-    Ok(())
+    Ok(response)
 }
 fn format_event_message(prompt: &str, path: &Path) -> Result<String> {
     const MAX_DATA: u64 = 16_384;
@@ -724,73 +808,34 @@ fn format_event_message(prompt: &str, path: &Path) -> Result<String> {
     ))
 }
 
-fn state_is_present(dir: &Path) -> bool {
-    dir.join("state.json").is_file()
-}
-
 fn run_claude(
     dir: &Path,
     launch: &launch::Launch,
     db: &Path,
     config: &BotConfig,
+    state_path: &Path,
     session: &Session,
-    resume: bool,
     message: &str,
 ) -> Result<String> {
-    let state_path = dir.join("state.json");
     check_claude(launch)?;
-    let instructions = preamble(dir, &launch.work, db, &config.id, config.system_prompt_mode)?;
-    let prompt_file: &Path = instructions.as_ref();
-    let mcp_base = if config.profile == Profile::Dedicated {
-        read_json(&dir.join("mcp.json"))?
-    } else {
-        serde_json::json!({"mcpServers": {}})
-    };
-    let mcp_config = todo_mcp::claude_config(db, &config.id, mcp_base)?;
+    let resume = state_path.is_file();
     let mut cmd = launch.command("claude");
-    cmd.env("BOTINUUM_BOT", &config.id)
-        .args([
-            "--print",
-            "--output-format",
-            "json",
-            "--system-prompt-snapshot",
-            "off",
-        ])
-        .arg(match config.system_prompt_mode {
-            PromptMode::Append => "--append-system-prompt-file",
-            PromptMode::Replace => "--system-prompt-file",
-        })
-        .arg(std::path::absolute(prompt_file)?)
-        .arg(if resume { "--resume" } else { "--session-id" })
-        .arg(session.session_id.to_string())
+    cmd.args(["--print", "--output-format", "json"])
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
-    if config.profile == Profile::Dedicated {
-        cmd.arg("--strict-mcp-config");
-    }
-    if config.protect_control {
-        cmd.args(["--setting-sources", "user"]);
-        let settings = dir.join("claude-settings.json");
-        match fs::symlink_metadata(&settings) {
-            Ok(metadata) if metadata.is_file() => {
-                cmd.arg("--settings").arg(settings);
-            }
-            Ok(_) => return Err("claude-settings.json doit être un fichier ordinaire.".into()),
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-            Err(error) => return Err(error.into()),
-        }
-    }
-    cmd.arg("--mcp-config")
-        .arg(std::path::absolute(mcp_config.path())?)
-        .arg("--allowedTools")
-        .arg(format!(
-            "{},Edit(/MEMORY.md),Write(/MEMORY.md)",
-            todo_mcp::permissions()
-        ));
+    let _launch_files = claude_interactive::configure(
+        &mut cmd,
+        dir,
+        launch,
+        db,
+        config,
+        session.session_id,
+        resume,
+    )?;
     // Reserve identity before starting the process. A failure never silently forks the conversation.
     if !resume {
-        put_json(&state_path, session)?;
+        put_json(state_path, session)?;
     }
     let mut child = match cmd.spawn() {
         Ok(child) => child,
