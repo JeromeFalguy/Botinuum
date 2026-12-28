@@ -13,6 +13,8 @@ pub(super) struct Launch {
     pub(super) work: PathBuf,
     home: Option<PathBuf>,
     agent: Agent,
+    #[cfg(unix)]
+    run_lock: Option<std::sync::Arc<fs::File>>,
     #[cfg(target_os = "linux")]
     guard: Option<linux::Ruleset>,
 }
@@ -119,14 +121,53 @@ impl Launch {
             work,
             home,
             agent: config.agent,
+            #[cfg(unix)]
+            run_lock: None,
             #[cfg(target_os = "linux")]
             guard,
         })
     }
 
+    /// Keep a duplicate of the owner's locked open-file description. On Unix
+    /// the actual engine gets a non-CLOEXEC duplicate, so loss of the wrapper
+    /// cannot allow a concurrent wake while the engine is still running.
+    pub(super) fn hold_lock(self, lock: &fs::File) -> Result<Self> {
+        #[cfg(unix)]
+        {
+            let mut launch = self;
+            launch.run_lock = Some(std::sync::Arc::new(lock.try_clone()?));
+            Ok(launch)
+        }
+        #[cfg(not(unix))]
+        {
+            let _ = lock;
+            Ok(self)
+        }
+    }
+
     pub(super) fn command(&self, engine: &str) -> Command {
         let mut cmd = Command::new(engine);
         cmd.current_dir(&self.work);
+        #[cfg(unix)]
+        if let Some(lock) = &self.run_lock {
+            use std::os::{fd::AsRawFd, unix::process::CommandExt};
+            let lock = std::sync::Arc::clone(lock);
+            // SAFETY: fcntl is async-signal-safe; only the child descriptor's
+            // close-on-exec flag changes, never the parent's. The lock remains
+            // held until the last inherited descriptor is closed.
+            unsafe {
+                cmd.pre_exec(move || {
+                    let fd = lock.as_raw_fd();
+                    let flags = libc::fcntl(fd, libc::F_GETFD);
+                    if flags == -1
+                        || libc::fcntl(fd, libc::F_SETFD, flags & !libc::FD_CLOEXEC) == -1
+                    {
+                        return Err(std::io::Error::last_os_error());
+                    }
+                    Ok(())
+                });
+            }
+        }
         if let Some(home) = &self.home {
             cmd.env_clear();
             for key in ["PATH", "LANG", "LC_ALL", "LC_CTYPE", "TERM", "TZ"] {

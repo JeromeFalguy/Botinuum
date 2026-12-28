@@ -1,0 +1,157 @@
+use super::{
+    Agent, BotConfig, Profile, PromptMode, Session, check_claude, launch::Launch, preamble,
+    put_json, read_json, todo_mcp,
+};
+use crate::store::Result;
+use std::{env, fs, io::ErrorKind, path::Path, process::Command};
+use tempfile::{NamedTempFile, TempPath};
+use uuid::Uuid;
+
+/// Common launch flags for native and automated Claude turns. The returned
+/// temporary files must be kept alive until the engine exits.
+pub(super) fn configure(
+    cmd: &mut Command,
+    dir: &Path,
+    launch: &Launch,
+    db: &Path,
+    config: &BotConfig,
+    id: Uuid,
+    resume: bool,
+) -> Result<(TempPath, NamedTempFile)> {
+    let instructions = preamble(dir, &launch.work, db, &config.id, config.system_prompt_mode)?;
+    let prompt_file: &Path = instructions.as_ref();
+    let mcp_base = if config.profile == Profile::Dedicated {
+        read_json(&dir.join("mcp.json"))?
+    } else {
+        serde_json::json!({"mcpServers": {}})
+    };
+    let mcp_config = todo_mcp::claude_config(db, &config.id, mcp_base)?;
+    cmd.env("BOTINUUM_BOT", &config.id)
+        .args(["--system-prompt-snapshot", "off"])
+        .arg(match config.system_prompt_mode {
+            PromptMode::Append => "--append-system-prompt-file",
+            PromptMode::Replace => "--system-prompt-file",
+        })
+        .arg(std::path::absolute(prompt_file)?)
+        .arg(if resume { "--resume" } else { "--session-id" })
+        .arg(id.to_string());
+    if config.profile == Profile::Dedicated {
+        cmd.arg("--strict-mcp-config");
+    }
+    if config.protect_control {
+        cmd.args(["--setting-sources", "user"]);
+        let settings = dir.join("claude-settings.json");
+        match fs::symlink_metadata(&settings) {
+            Ok(metadata) if metadata.is_file() => {
+                cmd.arg("--settings").arg(settings);
+            }
+            Ok(_) => return Err("claude-settings.json doit être un fichier ordinaire.".into()),
+            Err(error) if error.kind() == ErrorKind::NotFound => {}
+            Err(error) => return Err(error.into()),
+        }
+    }
+    cmd.arg("--mcp-config")
+        .arg(std::path::absolute(mcp_config.path())?)
+        .arg("--allowedTools")
+        .arg(format!(
+            "{},Edit(/MEMORY.md),Write(/MEMORY.md)",
+            todo_mcp::permissions()
+        ));
+    Ok((instructions, mcp_config))
+}
+
+/// Run the native terminal UI, not a headless turn. In particular the terminal
+/// belongs to the engine, which presents its own permission and interrupt UI.
+pub(super) fn interactive(
+    dir: &Path,
+    launch: &Launch,
+    db: &Path,
+    config: &BotConfig,
+    state_path: &Path,
+    session: &mut Option<Session>,
+) -> Result<()> {
+    check_claude(launch)?;
+    let resume = session.is_some();
+    let next = Session {
+        bot_id: config.id.clone(),
+        agent: Agent::Claude,
+        profile: config.profile,
+        protect_control: config.protect_control,
+        session_id: session.as_ref().map_or_else(Uuid::new_v4, |s| s.session_id),
+        system_prompt_mode: config.system_prompt_mode,
+    };
+    let mut cmd = launch.command("claude");
+    // Match the headless launch's prompt and MCP configuration, but deliberately
+    // leave stdin/stdout/stderr inherited, omit --print, and let Claude's normal
+    // interactive permission handling run. Botinuum owns the session lifecycle
+    // and exclusive run lock, so never detach to a separate supervisor.
+    cmd.env("CLAUDE_CODE_DISABLE_AGENT_VIEW", "1")
+        .env("CLAUDE_CODE_DISABLE_BG_EXIT_HANDOFF", "1")
+        .args(["--permission-mode", "default"]);
+    let _launch_files = configure(&mut cmd, dir, launch, db, config, next.session_id, resume)?;
+    // Reserve the identity before starting the process, just as a wake does.
+    // Once the engine starts, never silently switch the user's conversation.
+    if !resume {
+        put_json(state_path, &next)?;
+    }
+    let mut child = match cmd.spawn() {
+        Ok(child) => child,
+        Err(e) => {
+            if !resume {
+                fs::remove_file(state_path)?;
+            }
+            return Err(format!("Impossible de démarrer Claude Code : {e}").into());
+        }
+    };
+    let id = next.session_id;
+    *session = Some(next);
+    let status = child.wait()?;
+    if !status.success() {
+        return Err(format!("Claude Code a quitté avec le statut {status}.").into());
+    }
+    // Claude creates its persisted transcript only after the first message.
+    // A clean exit without any transcript is not a conversation to resume.
+    // Do not discard an older session or a failed/ambiguous launch.
+    if !resume && !transcript_exists(dir, launch, config, id)? {
+        fs::remove_file(state_path)?;
+        *session = None;
+    }
+    Ok(())
+}
+
+fn transcript_exists(dir: &Path, launch: &Launch, config: &BotConfig, id: Uuid) -> Result<bool> {
+    let config_dir = if config.profile == Profile::Dedicated {
+        dir.join("profile/.claude")
+    } else if let Some(path) = env::var_os("CLAUDE_CONFIG_DIR").filter(|p| !p.is_empty()) {
+        launch.work.join(path)
+    } else {
+        let home = env::var_os("HOME")
+            .or_else(|| env::var_os("USERPROFILE"))
+            .ok_or("Impossible de déterminer le dossier de sessions Claude Code.")?;
+        launch.work.join(home).join(".claude")
+    };
+    let projects = config_dir.join("projects");
+    // Claude's documented storage layout is projects/<encoded-cwd>/<uuid>.jsonl.
+    // Scan only this identifier in the first-level project dirs, never user
+    // transcript contents. This also handles long encoded paths and custom
+    // project directory names.
+    let entries = match fs::read_dir(projects) {
+        Ok(entries) => entries,
+        Err(e) if e.kind() == ErrorKind::NotFound => return Ok(false),
+        Err(e) => return Err(e.into()),
+    };
+    let filename = format!("{id}.jsonl");
+    for entry in entries {
+        let entry = entry?;
+        let path = entry.path();
+        match fs::metadata(&path) {
+            Ok(metadata) if metadata.is_dir() && path.join(&filename).try_exists()? => {
+                return Ok(true);
+            }
+            Ok(_) => {}
+            Err(e) if e.kind() == ErrorKind::NotFound => {}
+            Err(e) => return Err(e.into()),
+        }
+    }
+    Ok(false)
+}
