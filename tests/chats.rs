@@ -366,3 +366,19 @@ fn resetting_session_with_pending_messages_is_refused() {
     ok(f.cmd(&["reset-session", "--expect", id]).output().unwrap());
     assert!(!f.bot.join("state.json").exists());
 }
+
+#[test]
+fn inaccessible_execution_lock_does_not_submit_a_message() {
+    let f = Fixture::new();
+    let outside = f.tmp.path().join("outside");
+    fs::write(&outside, "untouched").unwrap();
+    std::os::unix::fs::symlink(&outside, f.bot.join(".run.lock")).unwrap();
+    error(
+        f.chat(&["send", "--prompt", "must-not-submit", "--json"])
+            .output()
+            .unwrap(),
+        "fichier ordinaire",
+    );
+    assert_eq!(f.json(&["queue", "--json"]), serde_json::json!([]));
+    assert_eq!(fs::read_to_string(outside).unwrap(), "untouched");
+}

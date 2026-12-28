@@ -230,6 +230,8 @@ botinuum bot chat open --dir "$BOT" --thread audit        # même conversation
   sans tour artificiel ni modèle appelé au démarrage. Claude réserve un ID ;
   quitter un chat neuf sans envoyer de message ne laisse pas de session vide.
   Les versions de référence sont Claude Code 2.1.353 et Codex CLI 0.149.0.
+  Pour un bot protégé, Codex doit être 0.149.0 ou exposer l'option
+  `--no-daemon`, afin de ne pas réutiliser un processus moteur non protégé.
 - Avec Codex natif, la mission et la mémoire actuelles sont aussi chargées
   comme instructions de projet via un `AGENTS.override.md` géré et privé
   (0600) à la racine du bot, hors `work/` si protégé. Codex ne réinjecte
@@ -277,13 +279,15 @@ parler immédiatement au fil courant. Les messages externes sont traités
 peut s'exécuter à la fois par bot, même si les messages visent des fils
 différents. Les messages en file utilisent le profil et l'environnement du
 processus qui les traite ; avec un profil partagé, ouvre et réveille le bot
-sous le même compte et avec le même dossier de configuration moteur. Sur Unix (Linux/WSL compris), le processus moteur conserve
+sous le même compte et avec le même dossier de configuration moteur. Sur
+Unix (Linux/WSL compris), le processus moteur conserve
 également le verrou si le lanceur Botinuum est tué seul : il faut fermer
 le moteur encore vivant avant de relancer. En cas de descendant du moteur
 toujours actif, ne supprime pas le fichier `.run.lock` : attends sa fin
 ou arrête ce processus en connaissance de cause, puis lance `chat drain`.
 La protection de la durée de vie du verrou après arrêt brutal est testée
-sur Linux, pas sur Windows natif.
+sur Linux, pas sur Windows natif. Le verrou est un mécanisme coopératif de
+synchronisation, pas une frontière de sécurité contre un moteur hostile.
 
 Le journal SQLite privé `chat-queue/items.sqlite` conserve les messages,
 leur réponse ou erreur (tronquée à 64 Kio) et leur statut. Attention :

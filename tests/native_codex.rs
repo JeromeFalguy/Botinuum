@@ -12,6 +12,10 @@ use tempfile::TempDir;
 const ID: &str = "12345678-9abc-4def-8123-456789abcdef";
 const FAKE: &str = r#"#!/bin/sh
 set -eu
+if [ "$*" = '--version' ]; then
+  if [ -f unknown-cli ]; then echo 'codex-cli 0.150.1'; else echo 'codex-cli 0.149.0'; fi
+  exit 0
+fi
 if [ "$*" = 'resume --help' ]; then
   if [ -f old-cli ]; then echo 'Usage: codex resume'; else echo 'Options: --no-daemon'; fi
   exit 0
@@ -373,4 +377,30 @@ fn native_chat_never_overwrites_a_user_override_or_symlink() {
     assert!(!case.open().status.success());
     assert!(fs::symlink_metadata(&path).unwrap().is_symlink());
     assert_eq!(fs::read_to_string(target).unwrap(), "Mon fichier externe");
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn protected_native_cli_without_explicit_daemon_control_requires_verified_version() {
+    let case = Case::new("dedicated", true);
+    fs::write(case.work.join("old-cli"), "").unwrap();
+    fs::write(case.work.join("unknown-cli"), "").unwrap();
+    let output = case.open();
+    assert!(!output.status.success());
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    if stderr.contains("Protection Landlock indisponible")
+        && env::var_os("BOTINUUM_REQUIRE_LANDLOCK").is_none()
+    {
+        assert!(!case.bot.join("state.json").exists());
+        return;
+    }
+    assert!(
+        stderr.contains("Réutilisation du daemon non vérifiée"),
+        "{stderr}"
+    );
+    assert!(!case.bot.join("state.json").exists());
+    assert!(!case.bot.join("AGENTS.override.md").exists());
+    fs::remove_file(case.work.join("unknown-cli")).unwrap();
+    success(case.open());
+    assert_native_args(&case, "PAPRIKA", false);
 }

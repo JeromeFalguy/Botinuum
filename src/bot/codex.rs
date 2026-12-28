@@ -272,8 +272,6 @@ pub(super) fn interactive(
     session: &mut Option<Session>,
 ) -> Result<()> {
     let instructions = preamble_text(dir, &launch.work, db, &config.id)?;
-    prepare_doc(dir, &launch.work, &instructions, true)?;
-
     // New Codex releases can reuse a daemon which may not have inherited the launcher
     // protection. Force a fresh local engine wherever the documented flag is supported.
     // Codex 0.149 has no --no-daemon flag; its TUI skips implicit daemon reuse
@@ -286,6 +284,18 @@ pub(super) fn interactive(
         return Err("Impossible de vérifier les options du terminal Codex.".into());
     }
     let no_daemon = String::from_utf8_lossy(&help.stdout).contains("--no-daemon");
+    if config.protect_control && !no_daemon {
+        // For this specific version, upstream skips implicit daemon reuse
+        // whenever explicit config overrides are supplied. Do not assume
+        // that an unverified engine without --no-daemon has that behavior.
+        let version = launch.command("codex").arg("--version").output()?;
+        if !version.status.success()
+            || String::from_utf8_lossy(&version.stdout).trim() != "codex-cli 0.149.0"
+        {
+            return Err("Chat Codex protégé : utilise Codex CLI 0.149.0 ou une version proposant --no-daemon. Réutilisation du daemon non vérifiée.".into());
+        }
+    }
+    prepare_doc(dir, &launch.work, &instructions, true)?;
 
     if session.is_none() {
         let mut server = AppServer::initialize(launch, &config.id)?;

@@ -65,8 +65,9 @@ def wait_for_native_turn(binary, bot, env, prompt, response, requests):
         os.execve(str(binary), [str(binary), "bot", "chat", "open", "--dir", str(bot)], env)
     screen = bytearray()
     before = len(requests)
-    sent = False
-    exiting = False
+    phase = "loading"
+    typed_offset = 0
+    last_output = time.monotonic()
     exit_status = None
     deadline = time.monotonic() + 60
     try:
@@ -82,6 +83,7 @@ def wait_for_native_turn(binary, bot, env, prompt, response, requests):
                 if not data:
                     break
                 screen.extend(data)
+                last_output = time.monotonic()
                 # Answer only terminal-probe queries, as a simple VT100 terminal.
                 if b"\x1b[6n" in data:
                     os.write(fd, b"\x1b[1;1R")
@@ -90,21 +92,34 @@ def wait_for_native_turn(binary, bot, env, prompt, response, requests):
                 if b"\x1b[?u" in data:
                     os.write(fd, b"\x1b[?0u")
             plain = CSI.sub(b"", screen)
-            if (not sent and (bot / "state.json").exists()
-                    and (b"context left" in plain or b"Ask Codex" in plain
-                         or "›".encode() in plain)):
-                # Session creation must not spend a turn on a bootstrap message.
-                assert len(requests) == before
+            quiet = time.monotonic() - last_output >= 0.4
+            # Codex renders a provisional blank composer during "Resuming
+            # session…"; Enter during that phase may be buffered or lost. The
+            # configured model/reasoning footer appears only after the actual
+            # session configuration has arrived. Wait for it and a stable frame.
+            if (phase == "loading" and (bot / "state.json").exists()
+                    and b"gpt-5.3-codex default" in plain and quiet):
+                assert len(requests) == before, "Unexpected bootstrap model request"
                 assert descendant_holds_lock(pid, bot / ".run.lock"), "Aucun descendant natif ne conserve le verrou .run.lock"
+                typed_offset = len(screen)
                 os.write(fd, prompt.encode())
-                time.sleep(0.2)
+                phase = "typed"
+            elif (phase == "typed" and quiet
+                  and prompt.encode() in CSI.sub(b"", screen[typed_offset:])):
+                # Send exactly one Enter, after Codex has visibly rendered the
+                # draft in its actual composer; don't submit during startup.
+                assert len(requests) == before, "A draft without Enter was unexpectedly sent"
                 os.write(fd, b"\r")
-                sent = True
-            if sent and not exiting and response.encode() in plain:
+                phase = "submitted"
+            elif (phase == "submitted" and response.encode() in plain and quiet):
+                assert len(requests) == before + 1, "Expected one completed model request"
+                typed_offset = len(screen)
                 os.write(fd, b"/exit")
-                time.sleep(0.2)
+                phase = "exit_typed"
+            elif (phase == "exit_typed" and quiet
+                  and b"/exit" in CSI.sub(b"", screen[typed_offset:])):
                 os.write(fd, b"\r")
-                exiting = True
+                phase = "exiting"
             done, status = os.waitpid(pid, os.WNOHANG)
             if done:
                 exit_status = status
@@ -118,7 +133,7 @@ def wait_for_native_turn(binary, bot, env, prompt, response, requests):
                     break
                 time.sleep(0.1)
         transcript = CSI.sub(b"", screen).decode(errors="replace")[-4000:]
-        assert sent and exiting and exit_status is not None, transcript
+        assert phase == "exiting" and exit_status is not None, (phase, len(requests) - before, transcript)
         assert os.waitstatus_to_exitcode(exit_status) == 0, transcript
         assert len(requests) == before + 1, (len(requests), before, transcript)
     finally:

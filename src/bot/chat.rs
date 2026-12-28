@@ -372,8 +372,10 @@ pub(super) fn execute(command: ChatCommand, db: Option<&Path>) -> Result<()> {
             let (_, db) = work_and_db(&dir, &config, db)?;
             let queue_lock = chat_queue::lock(&dir)?;
             state_path(&dir, &thread, false)?;
-            let id = chat_queue::enqueue(&dir, &thread, &prompt, Some(&db))?;
+            // A real lock error must not leave a message the caller believes
+            // was rejected. A busy lock (None) is a normal submission.
             let lock = try_run_lock(&dir)?;
+            let id = chat_queue::enqueue(&dir, &thread, &prompt, Some(&db))?;
             drop(queue_lock);
             match lock {
                 Some(lock) => {
