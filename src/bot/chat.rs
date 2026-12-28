@@ -225,12 +225,12 @@ fn list(dir: &Path, config: &BotConfig) -> Result<Vec<serde_json::Value>> {
 
 fn open(dir: &Path, db: Option<&Path>, thread: &str) -> Result<()> {
     let lock = run_lock(dir)?;
-    let result = open_locked(dir, db, thread);
+    let result = open_locked(dir, db, thread, &lock);
     drain_and_unlock(dir, lock)?;
     result
 }
 
-fn open_locked(dir: &Path, db: Option<&Path>, thread: &str) -> Result<()> {
+fn open_locked(dir: &Path, db: Option<&Path>, thread: &str, lock: &File) -> Result<()> {
     let config = load_config(dir)?;
     let state_path = state_path(dir, thread, false)?;
     let (work, db) = work_and_db(dir, &config, db)?;
@@ -253,14 +253,21 @@ fn open_locked(dir: &Path, db: Option<&Path>, thread: &str) -> Result<()> {
         .join("runs")
         .join(format!("{}-{}.json", run.started_at_unix, run.id));
     put_json(&log, &run)?;
-    let result = launch::Launch::prepare(dir, work, &config, false).and_then(|launch| match config
-        .agent
-    {
-        Agent::Claude => {
-            claude_interactive::interactive(dir, &launch, &db, &config, &state_path, &mut session)
-        }
-        Agent::Codex => codex::interactive(dir, &launch, &db, &config, &state_path, &mut session),
-    });
+    let result = launch::Launch::prepare(dir, work, &config, false)
+        .and_then(|launch| launch.hold_lock(lock))
+        .and_then(|launch| match config.agent {
+            Agent::Claude => claude_interactive::interactive(
+                dir,
+                &launch,
+                &db,
+                &config,
+                &state_path,
+                &mut session,
+            ),
+            Agent::Codex => {
+                codex::interactive(dir, &launch, &db, &config, &state_path, &mut session)
+            }
+        });
     run.session_id = if state_path.is_file() {
         session.as_ref().map(|s| s.session_id)
     } else {
@@ -296,6 +303,7 @@ pub(super) fn drain_and_unlock(dir: &Path, run_lock: File) -> Result<()> {
             Wake::Manual(pending.prompt),
             &pending.thread,
             None,
+            &run_lock,
         );
         let queue_lock = chat_queue::lock(dir)?;
         match result {
@@ -418,8 +426,8 @@ pub(super) fn execute(command: ChatCommand, db: Option<&Path>) -> Result<()> {
         ChatCommand::Retry { dir, id } => {
             let dir = dir.canonicalize()?;
             load_config(&dir)?;
-            let lock = run_lock(&dir)?;
             let queue_lock = chat_queue::lock(&dir)?;
+            let lock = run_lock(&dir)?;
             let previous = chat_queue::record(&dir, id)?.ok_or("Message inconnu.")?;
             state_path(&dir, &previous.pending.thread, false)?;
             let new_id = chat_queue::retry(&dir, id)?;

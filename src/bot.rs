@@ -292,8 +292,16 @@ pub fn execute(command: BotCommand, db: Option<&Path>) -> Result<()> {
             } else {
                 for run in runs {
                     println!(
-                        "{} {} {} {} {}",
-                        run.started_at_unix, run.id, run.thread, run.trigger, run.status
+                        "{} {} {} {}{}",
+                        run.started_at_unix,
+                        run.id,
+                        run.trigger,
+                        run.status,
+                        if run.thread == "main" {
+                            String::new()
+                        } else {
+                            format!(" {}", run.thread)
+                        }
                     );
                 }
             }
@@ -438,13 +446,19 @@ fn login(dir: &Path) -> Result<()> {
     if config.profile != Profile::Dedicated {
         return Err("Le profil partagé réutilise la connexion habituelle du moteur.".into());
     }
-    load_session(&dir, &config)?;
+    let lock = run_lock(&dir)?;
+    let result = login_locked(&dir, &config, &lock);
+    chat::drain_and_unlock(&dir, lock)?;
+    result
+}
+fn login_locked(dir: &Path, config: &BotConfig, lock: &File) -> Result<()> {
+    load_session(dir, config)?;
     let work = if config.protect_control {
-        launch::child_dir(&dir, "work")?
+        launch::child_dir(dir, "work")?
     } else {
-        dir.clone()
+        dir.to_owned()
     };
-    let launch = launch::Launch::prepare(&dir, work, &config, true)?;
+    let launch = launch::Launch::prepare(dir, work, config, true)?.hold_lock(lock)?;
     let status = match config.agent {
         Agent::Claude => launch.command("claude").args(["auth", "login"]).status()?,
         Agent::Codex => launch.command("codex").arg("login").status()?,
@@ -491,8 +505,18 @@ fn run_lock(dir: &Path) -> Result<File> {
 
 fn reset_session(dir: &Path, expect: Uuid, thread: &str) -> Result<()> {
     let dir = dir.canonicalize()?;
+    let _queue_lock = chat_queue::lock(&dir)?;
     let _lock = run_lock(&dir)?;
     let config = load_config(&dir)?;
+    if chat_queue::list(&dir)?
+        .iter()
+        .any(|message| message.thread == thread)
+    {
+        return Err(
+            "Des messages de ce fil attendent ; traite la file avant de réinitialiser sa session."
+                .into(),
+        );
+    }
     let state_path = chat::state_path(&dir, thread, true)?;
     let session =
         load_session_at(&state_path, &config)?.ok_or("Le fil n’a pas de session active.")?;
@@ -606,7 +630,7 @@ fn wake(dir: &Path, db: Option<&Path>, wake: Wake, thread: &str, json: bool) -> 
     let dir = dir.canonicalize()?;
     load_config(&dir)?;
     let lock = run_lock(&dir)?;
-    let result = wake_locked(&dir, db, wake, thread, Some(json));
+    let result = wake_locked(&dir, db, wake, thread, Some(json), &lock);
     chat::drain_and_unlock(&dir, lock)?;
     result.map(|_| ())
 }
@@ -617,6 +641,7 @@ fn wake_locked(
     wake: Wake,
     thread: &str,
     output: Option<bool>,
+    lock: &File,
 ) -> Result<Option<String>> {
     let config = load_config(dir)?;
     let state_path = chat::state_path(dir, thread, false)?;
@@ -731,10 +756,9 @@ fn wake_locked(
                     config.id
                 );
             }
-            let result =
-                launch::Launch::prepare(dir, work, &config, false).and_then(|launch| match config
-                    .agent
-                {
+            let result = launch::Launch::prepare(dir, work, &config, false)
+                .and_then(|launch| launch.hold_lock(lock))
+                .and_then(|launch| match config.agent {
                     Agent::Claude => {
                         let s = session.get_or_insert_with(|| Session {
                             bot_id: config.id.clone(),

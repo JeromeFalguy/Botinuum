@@ -230,6 +230,17 @@ botinuum bot chat open --dir "$BOT" --thread audit        # même conversation
   sans tour artificiel ni modèle appelé au démarrage. Claude réserve un ID ;
   quitter un chat neuf sans envoyer de message ne laisse pas de session vide.
   Les versions de référence sont Claude Code 2.1.353 et Codex CLI 0.149.0.
+- Avec Codex natif, la mission et la mémoire actuelles sont aussi chargées
+  comme instructions de projet via un `AGENTS.override.md` géré et privé
+  (0600) à la racine du bot, hors `work/` si protégé. Codex ne réinjecte
+  pas les instructions développeur changées dans une conversation existante ;
+  ce fichier permet de recharger le contexte sans exposer son texte dans
+  les arguments du processus. Botinuum le régénère à chaque lancement
+  après la première ouverture native et conserve `AGENTS.md` d'origine.
+  Ne modifie pas ce fichier généré, ne le versionne pas. Un override
+  préexistant non géré est laissé intact ; le lancement natif le signale
+  et refuse de le remplacer. La racine de projet Codex est le dossier
+  contenant `bot.json` (pas un dépôt Git imbriqué).
 - Botinuum ne pilote pas les raccourcis natifs. Dans Claude (2.1.275+),
   `Entrée` met le message en attente, `Ctrl+Entrée` le transmet
   immédiatement quand le moteur le permet (ou interrompt et envoie après),
@@ -264,7 +275,15 @@ la fermeture du terminal** : utilise alors les commandes du terminal pour
 parler immédiatement au fil courant. Les messages externes sont traités
 à sa fermeture. Les bots partagent leur mémoire et un seul tour moteur
 peut s'exécuter à la fois par bot, même si les messages visent des fils
-différents.
+différents. Les messages en file utilisent le profil et l'environnement du
+processus qui les traite ; avec un profil partagé, ouvre et réveille le bot
+sous le même compte et avec le même dossier de configuration moteur. Sur Unix (Linux/WSL compris), le processus moteur conserve
+également le verrou si le lanceur Botinuum est tué seul : il faut fermer
+le moteur encore vivant avant de relancer. En cas de descendant du moteur
+toujours actif, ne supprime pas le fichier `.run.lock` : attends sa fin
+ou arrête ce processus en connaissance de cause, puis lance `chat drain`.
+La protection de la durée de vie du verrou après arrêt brutal est testée
+sur Linux, pas sur Windows natif.
 
 Le journal SQLite privé `chat-queue/items.sqlite` conserve les messages,
 leur réponse ou erreur (tronquée à 64 Kio) et leur statut. Attention :

@@ -30,6 +30,34 @@ import time
 CSI = re.compile(rb"\x1b\[[0-?]*[ -/]*[@-~]")
 
 
+def descendant_holds_lock(pid, expected):
+    """Verify native engine descendants inherit the actual lock descriptor."""
+    pending = [pid]
+    seen = {pid}
+    while pending:
+        parent = pending.pop()
+        try:
+            children = Path(f"/proc/{parent}/task/{parent}/children").read_text().split()
+        except FileNotFoundError:
+            continue
+        for child in map(int, children):
+            if child in seen:
+                continue
+            seen.add(child)
+            pending.append(child)
+            try:
+                descriptors = list(Path(f"/proc/{child}/fd").iterdir())
+            except FileNotFoundError:
+                continue
+            for fd in descriptors:
+                try:
+                    if os.readlink(fd) == str(expected):
+                        return True
+                except FileNotFoundError:
+                    continue
+    return False
+
+
 def wait_for_native_turn(binary, bot, env, prompt, response, requests):
     """Use a genuine controlling terminal; do not mock Codex or its stdin."""
     pid, fd = pty.fork()
@@ -67,6 +95,7 @@ def wait_for_native_turn(binary, bot, env, prompt, response, requests):
                          or "›".encode() in plain)):
                 # Session creation must not spend a turn on a bootstrap message.
                 assert len(requests) == before
+                assert descendant_holds_lock(pid, bot / ".run.lock"), "Aucun descendant natif ne conserve le verrou .run.lock"
                 os.write(fd, prompt.encode())
                 time.sleep(0.2)
                 os.write(fd, b"\r")
@@ -123,6 +152,8 @@ enabled = false
 name = "Botinuum local model double"
 base_url = "{provider_url}"
 wire_api = "responses"
+[projects.{json.dumps(str(bot))}]
+trust_level = "trusted"
 [projects.{json.dumps(str(workspace))}]
 trust_level = "trusted"
 ''', encoding="utf-8")
@@ -132,6 +163,10 @@ trust_level = "trusted"
         "codexNetworkAccess": False,
         "triggers": {"signal": {"type": "event", "prompt": "WAKE_FINAL"}},
     }), encoding="utf-8")
+    original_agents = (bot / "AGENTS.md").read_text() + "\nROOT_AGENTS_ORIGINAL\n"
+    (bot / "AGENTS.md").write_text(original_agents, encoding="utf-8")
+    (workspace / "AGENTS.md").write_text("WORK_AGENTS_ORIGINAL", encoding="utf-8")
+    (workspace / ".git").mkdir()  # A nested marker must not hide the protected root.
     (workspace / "MEMORY.md").write_text("MEMENTO_CODEX", encoding="utf-8")
     requests.clear()
     session_ids = []
@@ -161,10 +196,15 @@ trust_level = "trusted"
         assert marker in bodies[i], (marker, bodies[i][-2000:])
         assert "MEMENTO_CODEX" in bodies[i]
         assert "items.sqlite" in bodies[i]
+        assert "ROOT_AGENTS_ORIGINAL" in bodies[i]
+        assert "WORK_AGENTS_ORIGINAL" in bodies[i]
         assert requests[i]["instructions"].startswith("# Botinuum")
     assert "NATIVE_FIRST" in bodies[1] and "LOCAL_TEST_1" in bodies[1]
     assert "WAKE_SECOND" in bodies[2] and "LOCAL_TEST_2" in bodies[2]
     assert "NATIVE_THIRD" in bodies[3] and "LOCAL_TEST_3" in bodies[3]
+    assert (bot / "AGENTS.md").read_text() == original_agents
+    assert (workspace / "AGENTS.md").read_text() == "WORK_AGENTS_ORIGINAL"
+    assert ((bot / "AGENTS.override.md").stat().st_mode & 0o777) == 0o600
     print("Codex natif : premier chat, réveil, chat et réveil sur la même session, contexte actualisé.")
 
 

@@ -26,6 +26,8 @@ if [ "$1" = resume ]; then
     if (printf changed > ../SOUL.md) 2>/dev/null; then exit 31; fi
     if (printf changed > ../state.json) 2>/dev/null; then exit 32; fi
     if (touch ../runs/forged.json) 2>/dev/null; then exit 33; fi
+    if (printf changed > ../AGENTS.override.md) 2>/dev/null; then exit 34; fi
+    test -f ../AGENTS.override.md
     printf 'learned' >> MEMORY.md
   fi
   if [ -f fail-native ]; then exit 41; fi
@@ -113,6 +115,7 @@ impl Case {
             serde_json::to_vec(&config).unwrap(),
         )
         .unwrap();
+        fs::write(case.bot.join("AGENTS.md"), "# CUSTOM_AGENTS_ORIGINAL\n").unwrap();
         fs::write(case.bot.join("SOUL.md"), "PAPRIKA \"citée\"\nMission.").unwrap();
         fs::write(case.work.join("MEMORY.md"), "Préférence courte").unwrap();
         case
@@ -175,7 +178,8 @@ fn success(output: Output) {
     );
 }
 
-fn assert_native_args(args: &[String], mission: &str, no_daemon: bool) {
+fn assert_native_args(case: &Case, mission: &str, no_daemon: bool) {
+    let args = case.args();
     assert_eq!(args[0], "resume");
     assert_eq!(args.last().unwrap(), ID);
     assert!(
@@ -200,14 +204,35 @@ fn assert_native_args(args: &[String], mission: &str, no_daemon: bool) {
             .iter()
             .any(|arg| arg == "--last" || arg == "--dangerously-bypass-approvals-and-sandbox")
     );
-    let encoded = args
-        .iter()
-        .find_map(|arg| arg.strip_prefix("developer_instructions="))
-        .unwrap();
-    let instructions: String = serde_json::from_str(encoded).unwrap();
+    assert!(
+        args.windows(2)
+            .any(|p| p == ["-c", "project_root_markers=[\"bot.json\"]"])
+    );
+    assert!(
+        args.windows(2)
+            .any(|p| p == ["-c", "project_doc_max_bytes=1048576"])
+    );
+    assert!(!args.join(" ").contains(mission));
+    assert!(!args.join(" ").contains("Préférence courte"));
+    assert!(
+        !args
+            .iter()
+            .any(|arg| arg.starts_with("developer_instructions="))
+    );
+    let path = case.bot.join("AGENTS.override.md");
+    let instructions = fs::read_to_string(&path).unwrap();
     assert!(instructions.contains(mission));
     assert!(instructions.contains("Préférence courte"));
     assert!(instructions.contains("items.sqlite"));
+    assert!(instructions.contains("CUSTOM_AGENTS_ORIGINAL"));
+    assert_eq!(
+        fs::read_to_string(case.bot.join("AGENTS.md")).unwrap(),
+        "# CUSTOM_AGENTS_ORIGINAL\n"
+    );
+    assert_eq!(
+        fs::metadata(path).unwrap().permissions().mode() & 0o777,
+        0o600
+    );
 }
 
 #[test]
@@ -236,7 +261,7 @@ fn first_native_chat_materializes_without_turn_and_resumes_after_wake() {
         !case.work.join("observed-turn").exists(),
         "aucun tour de bootstrap"
     );
-    assert_native_args(&case.args(), "PAPRIKA \"citée\"", true);
+    assert_native_args(&case, "PAPRIKA \"citée\"", true);
 
     fs::write(case.bot.join("SOUL.md"), "CUMIN").unwrap();
     success(case.run());
@@ -250,8 +275,14 @@ fn first_native_chat_materializes_without_turn_and_resumes_after_wake() {
             .contains("[Contexte Botinuum]")
     );
     assert!(case.contents("observed-turn").contains("CUMIN"));
+    assert!(case.contents("AGENTS.override.md").contains("CUMIN"));
+    assert!(!case.contents("AGENTS.override.md").contains("PAPRIKA"));
+    assert_eq!(
+        resume["params"]["config"]["project_root_markers"],
+        json!(["bot.json"])
+    );
     success(case.open());
-    assert_native_args(&case.args(), "CUMIN", true);
+    assert_native_args(&case, "CUMIN", true);
     assert!(!case.args().join(" ").contains("PAPRIKA"));
     assert_eq!(case.state(), first);
     assert_eq!(case.contents("observed-start").lines().count(), 1);
@@ -264,7 +295,7 @@ fn existing_headless_session_opens_without_bootstrap_on_old_native_cli() {
     let first = case.state();
     fs::write(case.work.join("old-cli"), "").unwrap();
     success(case.open());
-    assert_native_args(&case.args(), "PAPRIKA", false);
+    assert_native_args(&case, "PAPRIKA", false);
     assert_eq!(case.state(), first);
     assert!(!case.work.join("observed-name").exists());
     assert_eq!(case.contents("observed-start").lines().count(), 1);
@@ -309,7 +340,7 @@ fn native_codex_dedicated_profile_respects_landlock_or_refuses_early() {
         return;
     }
     success(output);
-    assert_native_args(&case.args(), "PAPRIKA", true);
+    assert_native_args(&case, "PAPRIKA", true);
     let observed = case.contents("observed-env");
     let values = observed.split('\n').collect::<Vec<_>>();
     assert_eq!(Path::new(values[0]), case.work);
@@ -320,4 +351,26 @@ fn native_codex_dedicated_profile_respects_landlock_or_refuses_early() {
     assert_eq!(case.state()["session_id"], ID);
     assert!(!case.bot.join("runs/forged.json").exists());
     assert!(case.contents("MEMORY.md").ends_with("learned"));
+}
+
+#[test]
+fn native_chat_never_overwrites_a_user_override_or_symlink() {
+    let case = Case::new("shared", false);
+    let path = case.bot.join("AGENTS.override.md");
+    fs::write(&path, "Mon override personnel").unwrap();
+    let refused = case.open();
+    assert!(!refused.status.success());
+    assert!(String::from_utf8_lossy(&refused.stderr).contains("n’est pas géré par Botinuum"));
+    assert_eq!(fs::read_to_string(&path).unwrap(), "Mon override personnel");
+    assert!(!case.bot.join("state.json").exists());
+    // Existing headless-only bots remain compatible with their project override.
+    success(case.run());
+    assert_eq!(fs::read_to_string(&path).unwrap(), "Mon override personnel");
+    fs::remove_file(&path).unwrap();
+    let target = case.root.path().join("outside");
+    fs::write(&target, "Mon fichier externe").unwrap();
+    std::os::unix::fs::symlink(&target, &path).unwrap();
+    assert!(!case.open().status.success());
+    assert!(fs::symlink_metadata(&path).unwrap().is_symlink());
+    assert_eq!(fs::read_to_string(target).unwrap(), "Mon fichier externe");
 }

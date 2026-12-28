@@ -23,6 +23,29 @@ import time
 import pexpect
 
 
+def descendant_holds_lease(pid, lock_path):
+    """The native process, not merely its Botinuum launcher, holds the lease."""
+    pending = [pid]
+    while pending:
+        parent = pending.pop()
+        try:
+            children = Path(f"/proc/{parent}/task/{parent}/children").read_text().split()
+        except (FileNotFoundError, ProcessLookupError, PermissionError):
+            continue
+        for child in children:
+            pending.append(int(child))
+            try:
+                for descriptor in Path(f"/proc/{child}/fd").iterdir():
+                    try:
+                        if descriptor.readlink() == lock_path:
+                            return True
+                    except (FileNotFoundError, ProcessLookupError, PermissionError):
+                        pass
+            except (FileNotFoundError, ProcessLookupError, PermissionError):
+                pass
+    return False
+
+
 def smoke(binary, claude, profile, protect, root, requests, server_url):
     bot = root / "bot"
     home = root / "home"
@@ -96,6 +119,10 @@ def smoke(binary, claude, profile, protect, root, requests, server_url):
         try:
             child.expect("❯")
             time.sleep(2)
+            if Path(f"/proc/{os.getpid()}/task/{os.getpid()}/children").is_file():
+                assert descendant_holds_lease(child.pid, bot / ".run.lock"), (
+                    "Native engine did not inherit the execution lease"
+                )
             if prompt:
                 child.send(prompt)
                 time.sleep(0.5)

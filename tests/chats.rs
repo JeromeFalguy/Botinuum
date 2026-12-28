@@ -286,3 +286,83 @@ fn thread_storage_does_not_follow_symlinks() {
     );
     assert_eq!(fs::read_dir(external).unwrap().count(), 0);
 }
+
+#[test]
+fn killed_wrapper_does_not_unlock_while_native_engine_is_alive() {
+    let f = Fixture::new();
+    fs::write(f.bot.join("hold-native"), "").unwrap();
+    let mut child = f
+        .chat(&["open"])
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+    f.wait_file("native-ready");
+    child.kill().unwrap(); // Kill only Botinuum, not the native engine.
+    child.wait().unwrap();
+    let first = f.json(&["send", "--prompt", "first", "--json"]);
+    let second = f.json(&["send", "--prompt", "second", "--json"]);
+    assert_eq!(first["status"], "queued");
+    assert_eq!(second["status"], "queued");
+    error(
+        f.cmd(&["run", "--prompt", "must-not-overlap"])
+            .output()
+            .unwrap(),
+        "déjà en cours",
+    );
+    assert!(!f.bot.join("observed-order").exists());
+    // The engine can close normally; the inherited lock then releases.
+    fs::remove_file(f.bot.join("hold-native")).unwrap();
+    let lock = fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(f.bot.join(".run.lock"))
+        .unwrap();
+    let start = Instant::now();
+    loop {
+        if FileExt::try_lock_exclusive(&lock).is_ok() {
+            break;
+        }
+        assert!(
+            start.elapsed() < Duration::from_secs(8),
+            "Native engine leaked its run lock"
+        );
+        thread::sleep(Duration::from_millis(20));
+    }
+    drop(lock);
+    ok(f.chat(&["drain"]).output().unwrap());
+    assert_eq!(
+        fs::read_to_string(f.bot.join("observed-order")).unwrap(),
+        "first\nsecond\n"
+    );
+    let records = f.json(&["queue", "--json"]);
+    assert_eq!(records[0]["status"], "succeeded");
+    assert_eq!(records[1]["status"], "succeeded");
+}
+
+#[test]
+fn resetting_session_with_pending_messages_is_refused() {
+    let f = Fixture::new();
+    ok(f.cmd(&["run", "--prompt", "initial"]).output().unwrap());
+    let previous = f.state("main");
+    let id = previous["session_id"].as_str().unwrap();
+    let lock = fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(f.bot.join(".run.lock"))
+        .unwrap();
+    FileExt::lock_exclusive(&lock).unwrap();
+    assert_eq!(
+        f.json(&["send", "--prompt", "pending", "--json"])["status"],
+        "queued"
+    );
+    drop(lock);
+    error(
+        f.cmd(&["reset-session", "--expect", id]).output().unwrap(),
+        "attendent",
+    );
+    assert_eq!(f.state("main"), previous);
+    ok(f.chat(&["drain"]).output().unwrap());
+    ok(f.cmd(&["reset-session", "--expect", id]).output().unwrap());
+    assert!(!f.bot.join("state.json").exists());
+}
