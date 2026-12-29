@@ -28,7 +28,13 @@ pub(super) fn configure(
     };
     bot_tools::claude_servers(dir, config, &mut mcp_base)?;
     bot_tools::configure_env(cmd, config)?;
-    let mcp_config = todo_mcp::claude_config(dir, db, &config.id, mcp_base)?;
+    let mcp_config = todo_mcp::claude_config(
+        dir,
+        db,
+        &config.id,
+        mcp_base,
+        &super::task_decisions::thread_for_state(dir, state_path)?,
+    )?;
     cmd.env("BOTINUUM_BOT", &config.id)
         .args(["--system-prompt-snapshot", "off"])
         .arg(match config.system_prompt_mode {

@@ -230,14 +230,16 @@ printf '%s' "$6" >"#,
     succeeded(a.run().output().unwrap());
     assert_eq!(
         a.observed("allowed"),
-        "mcp__botinuum_todo__add,mcp__botinuum_todo__list,mcp__botinuum_todo__show,mcp__botinuum_todo__note,mcp__botinuum_todo__done,mcp__botinuum_todo__reopen,mcp__botinuum_todo__propose_automation,Edit(/MEMORY.md),Write(/MEMORY.md)"
+        "mcp__botinuum_todo__add,mcp__botinuum_todo__list,mcp__botinuum_todo__show,mcp__botinuum_todo__note,mcp__botinuum_todo__done,mcp__botinuum_todo__reopen,mcp__botinuum_todo__propose_automation,mcp__botinuum_todo__ask_task,mcp__botinuum_todo__wait_external,mcp__botinuum_todo__resolve_external,mcp__botinuum_todo__prepare_worktree,Edit(/MEMORY.md),Write(/MEMORY.md)"
     );
     let cfg: Value = serde_json::from_str(&a.observed("mcp-config")).unwrap();
     let server = &cfg["mcpServers"]["botinuum_todo"];
     assert_eq!(server["type"], "stdio");
     assert_eq!(
         server["args"],
-        serde_json::json!(["--db", a.db, "--bot", "revue", "todo-mcp", "--dir", a.bot])
+        serde_json::json!([
+            "--db", a.db, "--bot", "revue", "todo-mcp", "--dir", a.bot, "--thread", "main"
+        ])
     );
     fs::remove_file(a.bot.join("MEMORY.md")).unwrap();
     succeeded(a.run().output().unwrap());

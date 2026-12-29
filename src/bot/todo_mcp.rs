@@ -20,6 +20,7 @@ pub(super) fn claude_config(
     db: &Path,
     bot: &str,
     mut config: Value,
+    thread: &str,
 ) -> Result<NamedTempFile> {
     let servers = config
         .get_mut("mcpServers")
@@ -28,7 +29,7 @@ pub(super) fn claude_config(
     if servers.contains_key(SERVER) {
         return Err("Le serveur MCP botinuum_todo est réservé au lanceur.".into());
     }
-    let (command, args) = server_command(dir, db, bot)?;
+    let (command, args) = server_command(dir, db, bot, thread)?;
     servers.insert(
         SERVER.into(),
         json!({
@@ -41,7 +42,12 @@ pub(super) fn claude_config(
     Ok(f)
 }
 
-pub(super) fn server_command(dir: &Path, db: &Path, bot: &str) -> Result<(String, Vec<String>)> {
+pub(super) fn server_command(
+    dir: &Path,
+    db: &Path,
+    bot: &str,
+    thread: &str,
+) -> Result<(String, Vec<String>)> {
     let executable = std::env::current_exe()?
         .into_os_string()
         .into_string()
@@ -61,13 +67,15 @@ pub(super) fn server_command(dir: &Path, db: &Path, bot: &str) -> Result<(String
             dir.to_str()
                 .ok_or("Le dossier du bot doit être en UTF-8.")?
                 .into(),
+            "--thread".into(),
+            thread.into(),
         ],
     ))
 }
 
 pub(super) fn permissions() -> String {
     format!(
-        "{},mcp__{SERVER}__propose_automation",
+        "{},mcp__{SERVER}__propose_automation,mcp__{SERVER}__ask_task,mcp__{SERVER}__wait_external,mcp__{SERVER}__resolve_external,mcp__{SERVER}__prepare_worktree",
         TOOLS.map(|tool| format!("mcp__{SERVER}__{tool}")).join(",")
     )
 }
@@ -78,7 +86,7 @@ fn tool(name: &str, description: &str, properties: Value, required: &[&str]) -> 
     }})
 }
 
-fn tools(proposals: bool) -> Value {
+fn tools(proposals: bool, tasks: bool) -> Value {
     let id = json!({"id":{"type":"integer","minimum":1}});
     let mut tools = vec![
         tool(
@@ -128,17 +136,67 @@ fn tools(proposals: bool) -> Value {
             &["name","trigger"],
         ));
     }
+    if tasks {
+        let properties = json!({"id":{"type":"integer","minimum":1},"text":{"type":"string","maxLength":8192},"context":{"type":"string","maxLength":32768}});
+        tools.push(tool("ask_task","Enregistre une question pour le propriétaire sur un item ; contexte et fil d'origine permettent de reprendre. N'affirme pas avoir reçu une réponse.",properties.clone(),&["id","text"]));
+        tools.push(tool(
+            "wait_external",
+            "Signale une attente d'événement externe distincte d'une question humaine.",
+            properties,
+            &["id", "text"],
+        ));
+        tools.push(tool("resolve_external","Lève uniquement une attente externe du fil d'origine, lorsque l'événement a été vérifié.",json!({"id":{"type":"string"}}),&["id"]));
+    }
+    if proposals {
+        tools.push(tool("prepare_worktree", "Prépare ou retrouve un worktree isolé pour un item de code. Choisis uniquement un alias de dépôt autorisé. Un prompt optionnel délègue le travail au fil natif distinct après ce tour (une délégation initiale par item). Présente le chemin et le fil à l’utilisateur.", super::task_worktree::schema(), &["item","repo"]));
+    }
     json!({"tools":tools})
 }
 
-fn call(db_path: &Path, bot: &str, dir: Option<&Path>, params: &Value) -> Result<Value> {
+fn call(
+    db_path: &Path,
+    bot: &str,
+    dir: Option<&Path>,
+    thread: Option<&str>,
+    params: &Value,
+) -> Result<Value> {
     let name = params["name"].as_str().ok_or("Nom d’outil manquant.")?;
+    if matches!(name, "ask_task" | "wait_external" | "resolve_external") {
+        let dir = dir.ok_or("Cet outil nécessite une session Botinuum.")?;
+        let thread = thread.ok_or("Cet outil nécessite un fil Botinuum.")?;
+        let args = params
+            .get("arguments")
+            .ok_or("Arguments de tâche manquants.")?;
+        return if name == "resolve_external" {
+            super::task_decisions::scoped_resume(dir, db_path, bot, thread, args)
+        } else {
+            super::task_decisions::scoped_wait(
+                dir,
+                db_path,
+                bot,
+                thread,
+                args,
+                if name == "ask_task" {
+                    "question"
+                } else {
+                    "external"
+                },
+            )
+        };
+    }
+    if name == "prepare_worktree" {
+        let dir = dir.ok_or("Cet outil nécessite une session Botinuum.")?;
+        let args = params
+            .get("arguments")
+            .ok_or("Arguments de worktree absents.")?;
+        return super::task_worktree::prepare_mcp(dir, db_path, bot, args);
+    }
     if name == "propose_automation" {
         let dir = dir.ok_or("Cet outil nécessite une session Botinuum.")?;
         let args = params
             .get("arguments")
             .ok_or("Arguments de proposition manquants.")?;
-        return super::automation_proposals::propose(dir, bot, args);
+        return super::automation_proposals::propose(dir, bot, thread, args);
     }
     let allowed: &[&str] = match name {
         "add" => &["key", "title", "url", "priority"],
@@ -228,7 +286,7 @@ fn call(db_path: &Path, bot: &str, dir: Option<&Path>, params: &Value) -> Result
     })
 }
 
-pub(crate) fn serve(db: &Path, bot: &str, dir: Option<&Path>) -> Result<()> {
+pub(crate) fn serve(db: &Path, bot: &str, dir: Option<&Path>, thread: Option<&str>) -> Result<()> {
     let mut input = io::stdin().lock();
     let mut out = io::stdout().lock();
     let mut frame = Vec::new();
@@ -268,9 +326,9 @@ pub(crate) fn serve(db: &Path, bot: &str, dir: Option<&Path>) -> Result<()> {
                     json!({"protocolVersion":version,"capabilities":{"tools":{}},"serverInfo":{"name":SERVER,"version":env!("CARGO_PKG_VERSION")}})
                 }
                 Some("ping") => json!({}),
-                Some("tools/list") => tools(dir.is_some()),
+                Some("tools/list") => tools(dir.is_some(), dir.is_some() && thread.is_some()),
                 Some("tools/call") => {
-                    let (is_error, text) = match call(db, bot, dir, params) {
+                    let (is_error, text) = match call(db, bot, dir, thread, params) {
                         Ok(data) => (false, data.to_string()),
                         Err(e) => (true, e.to_string()),
                     };

@@ -28,7 +28,8 @@ def main():
         parser.error("Claude Code not found")
     claude = Path(args.claude).resolve(strict=True)
     target = "mcp__botinuum_todo__propose_automation"
-    state = {"calls": 0, "sent": False, "result_seen": False}
+    state = {"calls": 0, "sent": False, "result_seen": False, "question_sent": False, "question_seen": False, "answer_seen": False, "item": None}
+    question_tool = "mcp__botinuum_todo__ask_task"
 
     class Stub(http.server.BaseHTTPRequestHandler):
         def do_GET(self):
@@ -62,6 +63,14 @@ def main():
                         and "pending_confirmation" in json.dumps(item.get("content"))
                     ):
                         state["result_seen"] = True
+                    if (item.get("type") == "tool_result" and item.get("tool_use_id") == "toolu_question"
+                        and not item.get("is_error") and "Confirm task change?" in json.dumps(item.get("content"))):
+                        state["question_seen"] = True
+            message_text = json.dumps(messages)
+            if "OWNER-ANSWER-SENTINEL" in message_text:
+                assert "PROPOSE-SMOKE-SENTINEL" in message_text, "Question transcript must resume"
+                assert "Confirm task change?" in message_text and "Question context sentinel" in message_text
+                state["answer_seen"] = True
 
             if (
                 target in names
@@ -82,10 +91,15 @@ def main():
                     },
                 }
                 stop = "tool_use"
+            elif question_tool in names and state["result_seen"] and not state["question_sent"]:
+                state["question_sent"] = True
+                content = {"type":"tool_use", "id":"toolu_question", "name":question_tool,
+                           "input":{"id":state["item"],"text":"Confirm task change?","context":"Question context sentinel"}}
+                stop = "tool_use"
             else:
                 content = {
                     "type": "text",
-                    "text": "LOCAL-PROPOSAL-READY" if state["result_seen"] else "NO-PROPOSAL-YET",
+                    "text": "OWNER-ANSWER-RECEIVED" if state["answer_seen"] else "LOCAL-PROPOSAL-READY" if state["question_seen"] else "NO-PROPOSAL-YET",
                 }
                 stop = "end_turn"
             reply = {
@@ -179,9 +193,12 @@ def main():
                     path.write_text(json.dumps(initial_settings), encoding="utf-8")
                 config = bot / "bot.json"
                 before = config.read_bytes()
+                db = work / "items.sqlite"
+                state["item"] = json.loads(subprocess.check_output([binary,"--db",db,"--bot","proposal","add","--key","review-task","--title","Review task","--json"],env=env,timeout=15))["id"]
+                subprocess.run([binary,"bot","chat","new","--dir",bot,"--name","audit"],env=env,timeout=15,check=True)
 
                 child = pexpect.spawn(
-                    str(binary), ["bot", "chat", "open", "--dir", str(bot)],
+                    str(binary), ["--db",str(db),"bot", "chat", "open", "--dir", str(bot),"--thread","audit"],
                     env=env, cwd=str(work), encoding="utf-8", timeout=45,
                     dimensions=(36, 120),
                 )
@@ -192,7 +209,7 @@ def main():
                     time.sleep(0.5)
                     child.send("\r")
                     child.expect("LOCAL-PROPOSAL-READY")
-                    assert state["sent"] and state["result_seen"], state
+                    assert state["sent"] and state["result_seen"] and state["question_sent"] and state["question_seen"], state
                     assert config.read_bytes() == before, "Chat must not register the trigger"
                     time.sleep(2)
                     child.send("/exit")
@@ -219,7 +236,20 @@ def main():
                 assert draft["trigger"]["schedule"] == {"cron": "0 9 * * 1-5", "timezone": "UTC"}
                 assert owner("apply", "--id", draft_id, "--expect", draft["revision"])["status"] == "registered"
                 assert json.loads(config.read_text())["triggers"]["morning"] == draft["trigger"]
-                print("Actual native Claude proposal -> exact owner preview -> confirmed automation, all loopback.")
+                assert pending[0]["source_thread"] == "audit"
+                state_file = bot / "chats" / "audit" / "state.json"
+                session = json.loads(state_file.read_text())["session_id"]
+                def task(action,*extra):
+                    return json.loads(subprocess.check_output([binary,"--db",db,"bot","task",action,"--dir",bot,*extra],env=env,timeout=45))
+                waits=task("list")
+                assert len(waits)==1 and waits[0]["thread"]=="audit" and waits[0]["status"]=="waiting_for_user", waits
+                question=task("preview","--id",waits[0]["id"])
+                answer=task("answer","--id",waits[0]["id"],"--expect",question["revision"],"--text","OWNER-ANSWER-SENTINEL")
+                assert answer["status"]=="succeeded",answer
+                assert state["answer_seen"],state
+                assert json.loads(state_file.read_text())["session_id"]==session
+                assert task("list")==[]
+                print("Actual native Claude proposal and task question -> owner confirmation/answer -> same named session, all loopback.")
             finally:
                 server.shutdown()
 

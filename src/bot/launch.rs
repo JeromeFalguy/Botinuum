@@ -11,6 +11,8 @@ mod seccomp;
 
 pub(super) struct Launch {
     pub(super) work: PathBuf,
+    pub(super) cwd: PathBuf,
+    pub(super) workspace_git_dir: Option<PathBuf>,
     home: Option<PathBuf>,
     agent: Agent,
     #[cfg(unix)]
@@ -140,6 +142,8 @@ impl Launch {
             None
         };
         Ok(Self {
+            cwd: work.clone(),
+            workspace_git_dir: None,
             work,
             home,
             agent: config.agent,
@@ -148,6 +152,22 @@ impl Launch {
             #[cfg(target_os = "linux")]
             guard,
         })
+    }
+
+    /// Switch the engine cwd, not the Landlock writable policy or bot todo.
+    /// The caller has verified the workspace belongs to the existing work/.
+    pub(super) fn with_code_workspace(
+        mut self,
+        code: Option<super::task_worktree::Verified>,
+    ) -> Result<Self> {
+        if let Some(code) = code {
+            if !code.cwd.starts_with(&self.work) || !code.bare.starts_with(&self.work) {
+                return Err("Worktree en dehors du dossier de travail.".into());
+            }
+            self.cwd = code.cwd;
+            self.workspace_git_dir = Some(code.bare);
+        }
+        Ok(self)
     }
 
     /// Keep a duplicate of the owner's locked open-file description. On Unix
@@ -175,7 +195,7 @@ impl Launch {
 
     pub(super) fn command(&self, engine: &str) -> Command {
         let mut cmd = Command::new(engine);
-        cmd.current_dir(&self.work);
+        cmd.current_dir(&self.cwd);
         #[cfg(unix)]
         if let Some(lock) = &self.run_lock {
             use std::os::{fd::AsRawFd, unix::process::CommandExt};

@@ -101,6 +101,8 @@ struct Metadata {
     name: String,
     archived: bool,
     created_at_unix: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    worktree: Option<super::task_worktree::Binding>,
 }
 
 pub(super) fn main_thread() -> String {
@@ -242,7 +244,10 @@ pub(super) fn thread_names(dir: &Path) -> Result<Vec<(String, bool)>> {
 
 pub(super) fn create_thread_locked(dir: &Path, name: &str) -> Result<()> {
     validate_thread(name)?;
-    if name == "main" || metadata(dir, name)?.is_some() {
+    if name == "main"
+        || super::task_worktree::reserved_thread(name)
+        || metadata(dir, name)?.is_some()
+    {
         return Err("Ce fil existe déjà.".into());
     }
     set_metadata(
@@ -251,8 +256,68 @@ pub(super) fn create_thread_locked(dir: &Path, name: &str) -> Result<()> {
             name: name.into(),
             archived: false,
             created_at_unix: unix_time()?,
+            worktree: None,
         },
     )
+}
+
+/// Only the owner path creates a reserved task thread. Persist the workspace
+/// binding together with the thread metadata, not alongside mutable work/.
+pub(super) fn ensure_worktree_thread_locked(
+    dir: &Path,
+    name: &str,
+    binding: &super::task_worktree::Binding,
+    reopen: bool,
+) -> Result<()> {
+    validate_thread(name)?;
+    if !super::task_worktree::reserved_thread(name) {
+        return Err("Nom de fil de travail invalide.".into());
+    }
+    match metadata(dir, name)? {
+        Some(mut meta) => {
+            if meta.worktree.as_ref() != Some(binding) {
+                return Err(
+                    "Ce fil existe avec une autre association de worktree ; aucun remplacement."
+                        .into(),
+                );
+            }
+            if meta.archived {
+                if !reopen {
+                    return Err("Le fil de travail est archivé ; ouvre-le explicitement.".into());
+                }
+                meta.archived = false;
+                set_metadata(dir, &meta)?;
+            }
+            Ok(())
+        }
+        None => set_metadata(
+            dir,
+            &Metadata {
+                name: name.into(),
+                archived: false,
+                created_at_unix: unix_time()?,
+                worktree: Some(binding.clone()),
+            },
+        ),
+    }
+}
+pub(super) fn workspace_for_thread(
+    dir: &Path,
+    config: &BotConfig,
+    name: &str,
+    db: &Path,
+) -> Result<Option<super::task_worktree::Verified>> {
+    let meta = metadata(dir, name)?;
+    match meta.and_then(|m| m.worktree) {
+        Some(binding) => {
+            let code = super::task_worktree::verify_thread(dir, config, &binding)?;
+            if code.db != db {
+                return Err("Base de todo différente de celle du worktree.".into());
+            }
+            Ok(Some(code))
+        }
+        None => Ok(None),
+    }
 }
 
 fn list(dir: &Path, config: &BotConfig) -> Result<Vec<serde_json::Value>> {
@@ -272,6 +337,7 @@ fn list(dir: &Path, config: &BotConfig) -> Result<Vec<serde_json::Value>> {
                 "name": name,
                 "archived": meta.as_ref().is_some_and(|m| m.archived),
                 "session_id": session.map(|s| s.session_id),
+                "worktree": meta.as_ref().and_then(|m| m.worktree.as_ref()),
                 "engine_sessions": refs,
                 "created_at_unix": meta.map(|m| m.created_at_unix),
                 "last_run": last_run
@@ -287,10 +353,11 @@ fn open(dir: &Path, db: Option<&Path>, thread: &str) -> Result<()> {
     result
 }
 
-fn open_locked(dir: &Path, db: Option<&Path>, thread: &str, lock: &File) -> Result<()> {
+pub(super) fn open_locked(dir: &Path, db: Option<&Path>, thread: &str, lock: &File) -> Result<()> {
     let config = load_config(dir)?;
     let state_path = state_path(dir, &config, thread, false)?;
     let (work, db) = work_and_db(dir, &config, db)?;
+    let code_workspace = workspace_for_thread(dir, &config, thread, &db)?;
     let mut session = load_session_at(&state_path, &config)?;
     let started = SystemTime::now().duration_since(UNIX_EPOCH)?;
     let mut run = Run {
@@ -318,6 +385,7 @@ fn open_locked(dir: &Path, db: Option<&Path>, thread: &str, lock: &File) -> Resu
         launch::child_dir(dir, "runs")?.join(format!("{}-{}.json", run.started_at_unix, run.id));
     put_json(&log, &run)?;
     let result = launch::Launch::prepare(dir, work, &config, false)
+        .and_then(|launch| launch.with_code_workspace(code_workspace))
         .and_then(|launch| launch.hold_lock(lock))
         .and_then(|launch| match config.agent {
             Agent::Claude => claude_interactive::interactive(
@@ -352,14 +420,31 @@ fn open_locked(dir: &Path, db: Option<&Path>, thread: &str, lock: &File) -> Resu
 /// Senders take the queue lock before enqueueing and attempting the run lock (nonblocking).
 /// This prevents the last message from being stranded at a normal turn boundary.
 pub(super) fn drain_and_unlock(dir: &Path, run_lock: File) -> Result<()> {
+    let mut promoted_worktrees = false;
     loop {
         let queue_lock = chat_queue::lock(dir)?;
+        if !promoted_worktrees {
+            if let Err(e) = super::task_worktree::promote(dir) {
+                eprintln!(
+                    "Délégations de worktree non admises : {}",
+                    crate::visible(&e.to_string())
+                );
+            }
+            promoted_worktrees = true;
+        }
         let Some(pending) = chat_queue::next(dir)? else {
             drop(run_lock);
             drop(queue_lock);
             return Ok(());
         };
+        // An answer may have been committed immediately before a crash in
+        // the task DB transaction. Reconcile before claiming the engine turn.
+        let reconciled = super::task_decisions::reconcile_answer(dir, &pending);
         let pending = chat_queue::claim(dir, pending.id)?;
+        if let Err(err) = reconciled {
+            chat_queue::finish(dir, pending.id, "failed", Some(&err.to_string()))?;
+            continue;
+        }
         drop(queue_lock);
         let result = wake_locked(
             dir,
@@ -387,7 +472,10 @@ pub(super) fn execute(command: ChatCommand, db: Option<&Path>) -> Result<()> {
             let lock = run_lock(&dir)?;
             load_config(&dir)?;
             validate_thread(&name)?;
-            if name == "main" || metadata(&dir, &name)?.is_some() {
+            if name == "main"
+                || super::task_worktree::reserved_thread(&name)
+                || metadata(&dir, &name)?.is_some()
+            {
                 return Err("Ce fil existe déjà.".into());
             }
             let result = set_metadata(
@@ -396,6 +484,7 @@ pub(super) fn execute(command: ChatCommand, db: Option<&Path>) -> Result<()> {
                     name,
                     archived: false,
                     created_at_unix: unix_time()?,
+                    worktree: None,
                 },
             );
             drop(lock);
@@ -521,6 +610,7 @@ fn set_archived(dir: &Path, thread: &str, archived: bool) -> Result<()> {
         name: thread.to_owned(),
         archived: false,
         created_at_unix: unix_time()?,
+        worktree: None,
     });
     meta.archived = archived;
     let result = set_metadata(dir, &meta);

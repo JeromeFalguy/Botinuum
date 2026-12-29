@@ -43,7 +43,13 @@ fn managed_doc(path: &Path) -> Result<Option<bool>> {
 /// the protected bot root (not work/) and never exposed in command-line args.
 /// Legacy headless-only bots keep their old launch behavior until native chat is
 /// first opened; once created, the document is refreshed for every launch.
-fn prepare_doc(dir: &Path, work: &Path, instructions: &str, native: bool) -> Result<bool> {
+fn prepare_doc(
+    dir: &Path,
+    work: &Path,
+    cwd: &Path,
+    instructions: &str,
+    native: bool,
+) -> Result<bool> {
     let path = dir.join(DOC_NAME);
     let existing = managed_doc(&path)?;
     if existing != Some(true) && !native {
@@ -54,16 +60,14 @@ fn prepare_doc(dir: &Path, work: &Path, instructions: &str, native: bool) -> Res
     }
     // Codex picks the nearest marker; a nested .git is intentionally ignored
     // but a nested bot.json would hide our protected parent context.
-    if work != dir {
-        match fs::symlink_metadata(work.join("bot.json")) {
-            Ok(_) => {
-                return Err(
-                    "work/bot.json masquerait la racine du bot pour Codex ; lancement refusé."
-                        .into(),
-                );
-            }
-            Err(error) if error.kind() == ErrorKind::NotFound => {}
-            Err(error) => return Err(error.into()),
+    if !cwd.starts_with(dir) {
+        return Err("Le dossier courant doit rester dans le bot.".into());
+    }
+    for ancestor in cwd.ancestors().take_while(|p| *p != dir) {
+        match fs::symlink_metadata(ancestor.join("bot.json")) {
+            Ok(_) => return Err("work/bot.json ou un bot.json dans un dossier de travail masquerait la racine du bot pour Codex ; lancement refusé.".into()),
+            Err(error) if error.kind()==ErrorKind::NotFound=>{},
+            Err(error)=>return Err(error.into()),
         }
     }
     // preamble_text already contains the original root AGENTS.md when work is
@@ -85,18 +89,17 @@ fn prepare_doc(dir: &Path, work: &Path, instructions: &str, native: bool) -> Res
     // The remaining half of the document budget accommodates work/AGENTS.md or
     // a user's override there. Fail rather than silently truncate the managed
     // context if that document alone is abnormally large.
-    if work != dir {
+    let mut remaining = (DOC_BUDGET - content.len()) as u64;
+    for ancestor in cwd.ancestors().take_while(|p| *p != dir) {
         for name in [DOC_NAME, "AGENTS.md"] {
-            match fs::metadata(work.join(name)) {
+            match fs::symlink_metadata(ancestor.join(name)) {
                 Ok(metadata) if metadata.is_file() => {
-                    if metadata.len() > (DOC_BUDGET - content.len()) as u64 {
-                        return Err(
-                            "Les instructions de work/ dépassent le budget Codex de 1 Mio.".into(),
-                        );
-                    }
+                    remaining=remaining.checked_sub(metadata.len()).ok_or("Les instructions des dossiers de travail dépassent le budget Codex de 1 Mio.")?;
                     break;
                 }
-                Ok(_) => {}
+                Ok(_) => {
+                    return Err("Un fichier d’instructions de travail n’est pas ordinaire.".into());
+                }
                 Err(error) if error.kind() == ErrorKind::NotFound => {}
                 Err(error) => return Err(error.into()),
             }
@@ -235,14 +238,18 @@ fn thread_params(
     launch: &super::launch::Launch,
     config: &BotConfig,
     doc: bool,
+    state_path: &Path,
 ) -> Result<Value> {
     let mut params = json!({
-        "cwd": launch.work,
+        "cwd": launch.cwd,
         "sandbox": "workspace-write",
         // Bootstrap and automated wakes must never grant approvals on the user's behalf.
         "approvalPolicy": "never",
         "developerInstructions": WAKE_INSTRUCTIONS,
     });
+    if let Some(bare) = &launch.workspace_git_dir {
+        params["config"]["sandbox_workspace_write.writable_roots"] = json!([bare]);
+    }
     if let Some(network_access) = config.codex_network_access {
         params["config"]["sandbox_workspace_write.network_access"] = json!(network_access);
     }
@@ -256,7 +263,12 @@ fn thread_params(
         params["config"]["project_root_markers"] = json!(["bot.json"]);
         params["config"]["project_doc_max_bytes"] = json!(DOC_BUDGET);
     }
-    for (key, value) in bot_tools::codex_overrides(dir, db, config)? {
+    for (key, value) in bot_tools::codex_overrides(
+        dir,
+        db,
+        config,
+        &super::task_decisions::thread_for_state(dir, state_path)?,
+    )? {
         params["config"][key] = value;
     }
     Ok(params)
@@ -315,11 +327,11 @@ pub(super) fn interactive(
             return Err("Chat Codex protégé : utilise Codex CLI 0.149.0 ou une version proposant --no-daemon. Réutilisation du daemon non vérifiée.".into());
         }
     }
-    prepare_doc(dir, &launch.work, &instructions, true)?;
+    prepare_doc(dir, &launch.work, &launch.cwd, &instructions, true)?;
 
     if session.is_none() {
         let mut server = AppServer::initialize(launch, config)?;
-        let mut params = thread_params(dir, db, launch, config, true)?;
+        let mut params = thread_params(dir, db, launch, config, true, state_path)?;
         params["ephemeral"] = json!(false);
         if config.system_prompt_mode == PromptMode::Replace {
             params["baseInstructions"] = json!(COMMON);
@@ -342,7 +354,7 @@ pub(super) fn interactive(
         // Verify a different process can find precisely this thread. Never use --last
         // or fall back to a new session when resuming an existing Botinuum conversation.
         let mut verifier = AppServer::initialize(launch, config)?;
-        let mut resume_params = thread_params(dir, db, launch, config, true)?;
+        let mut resume_params = thread_params(dir, db, launch, config, true, state_path)?;
         resume_params["threadId"] = json!(id);
         let persisted = verifier.call(2, "thread/resume", resume_params, |_| {})?;
         if thread_id(&persisted)? != id {
@@ -372,6 +384,12 @@ pub(super) fn interactive(
             "-c",
         ])
         .arg(format!("project_doc_max_bytes={DOC_BUDGET}"));
+    if let Some(bare) = &launch.workspace_git_dir {
+        cmd.arg("-c").arg(format!(
+            "sandbox_workspace_write.writable_roots={}",
+            json!([bare])
+        ));
+    }
     if let Some(network_access) = config.codex_network_access {
         cmd.arg("-c").arg(format!(
             "sandbox_workspace_write.network_access={network_access}"
@@ -385,7 +403,12 @@ pub(super) fn interactive(
             .arg(format!("model_reasoning_effort=\"{effort}\""));
     }
     bot_tools::configure_env(&mut cmd, config)?;
-    for (key, value) in bot_tools::codex_overrides(dir, db, config)? {
+    for (key, value) in bot_tools::codex_overrides(
+        dir,
+        db,
+        config,
+        &super::task_decisions::thread_for_state(dir, state_path)?,
+    )? {
         // These are primitive TOML-compatible JSON values, never credentials.
         cmd.arg("-c").arg(format!("{key}={value}"));
     }
@@ -419,9 +442,9 @@ pub(super) fn run(
 ) -> Result<String> {
     let instructions = thread_preamble_text(dir, &launch.work, db, config, state_path)?;
     bot_tools::check_codex_servers(launch, config)?;
-    let doc = prepare_doc(dir, &launch.work, &instructions, false)?;
+    let doc = prepare_doc(dir, &launch.work, &launch.cwd, &instructions, false)?;
     let mut server = AppServer::initialize(launch, config)?;
-    let mut params = thread_params(dir, db, launch, config, doc)?;
+    let mut params = thread_params(dir, db, launch, config, doc, state_path)?;
     let method = if let Some(existing) = session {
         params["threadId"] = json!(existing.session_id);
         "thread/resume"

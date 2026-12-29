@@ -170,7 +170,7 @@ fn scoped_mcp_proposal_is_draft_only_and_confirmation_is_exact() {
     let mut mcp = f.mcp(true, "review");
     let tools = mcp.rpc("tools/list", json!({}));
     let tools = tools["tools"].as_array().unwrap();
-    assert_eq!(tools.len(), 7);
+    assert_eq!(tools.len(), 8);
     assert!(
         tools
             .iter()
