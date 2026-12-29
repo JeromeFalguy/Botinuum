@@ -124,6 +124,8 @@ pub(super) fn inspect(dir: &Path, config: &BotConfig) -> Result<Value> {
     Ok(json!({
         "id": config.id,
         "agent": config.agent,
+        "model": config.model,
+        "reasoningEffort": config.reasoning_effort,
         "profile": config.profile,
         "protectControl": config.protect_control,
         "systemPromptMode": config.system_prompt_mode,

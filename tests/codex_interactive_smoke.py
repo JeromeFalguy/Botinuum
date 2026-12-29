@@ -24,6 +24,8 @@ import subprocess
 import tempfile
 import termios
 import threading
+
+from mcp_smoke_fixture import add_bot_tools, assert_bot_tools
 import time
 
 
@@ -58,7 +60,7 @@ def descendant_holds_lock(pid, expected):
     return False
 
 
-def wait_for_native_turn(binary, bot, env, prompt, response, requests):
+def wait_for_native_turn(binary, bot, env, prompt, response, requests, ready_marker=b"gpt-5.3-codex default"):
     """Use a genuine controlling terminal; do not mock Codex or its stdin."""
     pid, fd = pty.fork()
     if pid == 0:
@@ -98,7 +100,7 @@ def wait_for_native_turn(binary, bot, env, prompt, response, requests):
             # configured model/reasoning footer appears only after the actual
             # session configuration has arrived. Wait for it and a stable frame.
             if (phase == "loading" and (bot / "state.json").exists()
-                    and b"gpt-5.3-codex default" in plain and quiet):
+                    and ready_marker in plain and quiet):
                 assert len(requests) == before, "Unexpected bootstrap model request"
                 assert descendant_holds_lock(pid, bot / ".run.lock"), "Aucun descendant natif ne conserve le verrou .run.lock"
                 typed_offset = len(screen)
@@ -178,6 +180,7 @@ trust_level = "trusted"
         "codexNetworkAccess": False,
         "triggers": {"signal": {"type": "event", "prompt": "WAKE_FINAL"}},
     }), encoding="utf-8")
+    add_bot_tools(bot, binary, env)
     original_agents = (bot / "AGENTS.md").read_text() + "\nROOT_AGENTS_ORIGINAL\n"
     (bot / "AGENTS.md").write_text(original_agents, encoding="utf-8")
     (workspace / "AGENTS.md").write_text("WORK_AGENTS_ORIGINAL", encoding="utf-8")
@@ -189,21 +192,32 @@ trust_level = "trusted"
     def state_id():
         session_ids.append(json.loads((bot / "state.json").read_text())["session_id"])
 
+    def model_settings(model, effort):
+        subprocess.run([binary, "bot", "configure", "--dir", bot, "--model", model, "--reasoning-effort", effort],
+                       env=env, check=True, timeout=15)
+
+    model_settings("gpt-5.3-codex", "low")
     (bot / "SOUL.md").write_text("MISSION_NATIVE_FIRST", encoding="utf-8")
-    wait_for_native_turn(binary, bot, env, "NATIVE_FIRST", "LOCAL_TEST_1", requests)
+    wait_for_native_turn(binary, bot, env, "NATIVE_FIRST", "LOCAL_TEST_1", requests, b"gpt-5.3-codex low")
     state_id()
+    model_settings("gpt-5.2-codex", "high")
     (bot / "SOUL.md").write_text("MISSION_WAKE", encoding="utf-8")
     subprocess.run([binary, "bot", "run", "--dir", bot, "--prompt", "WAKE_SECOND"],
                    env=env, check=True, timeout=30)
     state_id()
+    model_settings("gpt-5.3-codex", "medium")
     (bot / "SOUL.md").write_text("MISSION_NATIVE_NEXT", encoding="utf-8")
-    wait_for_native_turn(binary, bot, env, "NATIVE_THIRD", "LOCAL_TEST_3", requests)
+    wait_for_native_turn(binary, bot, env, "NATIVE_THIRD", "LOCAL_TEST_3", requests, b"gpt-5.3-codex medium")
     state_id()
+    model_settings("gpt-5.2-codex", "low")
     (bot / "SOUL.md").write_text("MISSION_FINAL", encoding="utf-8")
     subprocess.run([binary, "bot", "wake", "--dir", bot, "--trigger", "signal",
                     "--event-id", "test-1"], env=env, check=True, timeout=30)
     state_id()
 
+    assert_bot_tools([json.dumps(body, ensure_ascii=False) for body in requests], workspace)
+    assert all("mcp__inventory__" in json.dumps(body) for body in requests)
+    assert all("mcp__botinuum_todo__" in json.dumps(body) for body in requests)
     assert len(set(session_ids)) == 1, session_ids
     assert len(requests) == 4, len(requests)
     bodies = [json.dumps(body, ensure_ascii=False) for body in requests]
@@ -214,12 +228,44 @@ trust_level = "trusted"
         assert "ROOT_AGENTS_ORIGINAL" in bodies[i]
         assert "WORK_AGENTS_ORIGINAL" in bodies[i]
         assert requests[i]["instructions"].startswith("# Botinuum")
+    for body, (model, effort) in zip(requests, (("gpt-5.3-codex", "low"), ("gpt-5.2-codex", "high"),
+                                                ("gpt-5.3-codex", "medium"), ("gpt-5.2-codex", "low"))):
+        assert body["model"] == model, body["model"]
+        assert body["reasoning"]["effort"] == effort, body.get("reasoning")
     assert "NATIVE_FIRST" in bodies[1] and "LOCAL_TEST_1" in bodies[1]
     assert "WAKE_SECOND" in bodies[2] and "LOCAL_TEST_2" in bodies[2]
     assert "NATIVE_THIRD" in bodies[3] and "LOCAL_TEST_3" in bodies[3]
     assert (bot / "AGENTS.md").read_text() == original_agents
     assert (workspace / "AGENTS.md").read_text() == "WORK_AGENTS_ORIGINAL"
     assert ((bot / "AGENTS.override.md").stat().st_mode & 0o777) == 0o600
+    # Real tool round trips against the model double. The built-in, scoped
+    # todo tool works unattended; the custom tool must not be auto-approved.
+    subprocess.run([binary, "bot", "run", "--dir", bot, "--prompt", "MCP_BUILTIN_PROBE"],
+                   env=env, check=True, timeout=30)
+    assert len(requests) == 6, len(requests)
+    builtin_items = json.loads(subprocess.check_output(
+        [binary, "--db", workspace / "items.sqlite", "--bot", "smoke", "list", "--json"], env=env))
+    assert any(item["item_key"] == "smoke-codex-todo" for item in builtin_items), builtin_items
+    subprocess.run([binary, "bot", "run", "--dir", bot, "--prompt", "MCP_CUSTOM_PROBE"],
+                   env=env, check=True, timeout=30)
+    assert len(requests) == 8, len(requests)
+    custom_items = json.loads(subprocess.check_output(
+        [binary, "--db", workspace / "inventory.sqlite", "--bot", "inventory", "list", "--json"],
+        env=env))
+    assert not custom_items, "A custom MCP write occurred without approval"
+    assert "function_call_output" in json.dumps(requests[7]), "No tool result from denied custom call"
+    config_path = bot / "bot.json"
+    cfg = json.loads(config_path.read_text(encoding="utf-8"))
+    cfg["mcpServers"]["inventory"]["allowedTools"] = ["add"]
+    config_path.write_text(json.dumps(cfg), encoding="utf-8")
+    subprocess.run([binary, "bot", "run", "--dir", bot, "--prompt", "MCP_EXPLICIT_ALLOW_PROBE"],
+                   env=env, check=True, timeout=30)
+    assert len(requests) == 10, len(requests)
+    allowed_items = json.loads(subprocess.check_output(
+        [binary, "--db", workspace / "inventory.sqlite", "--bot", "inventory", "list", "--json"],
+        env=env))
+    assert {item["item_key"] for item in allowed_items} == {"explicitly-allowed"}, allowed_items
+    assert json.loads((bot / "state.json").read_text())["session_id"] == session_ids[0]
     print("Codex natif : premier chat, réveil, chat et réveil sur la même session, contexte actualisé.")
 
 
@@ -247,8 +293,20 @@ def main():
                 "phase": "final_answer",
                 "content": [{"type": "output_text", "text": f"LOCAL_TEST_{n}", "annotations": []}],
             }
+            if n in (5, 7, 9):
+                tool = "mcp__botinuum_todo__add" if n == 5 else "mcp__inventory__add"
+                assert any(t.get("name") == tool for t in requests[-1]["tools"]), tool
+                item = {
+                    "id": f"fc_{n}", "type": "function_call", "status": "completed",
+                    "call_id": f"call_{n}", "name": tool,
+                    "arguments": json.dumps({"key": {5: "smoke-codex-todo", 7: "must-not-add", 9: "explicitly-allowed"}[n],
+                                             "title": "Local test item"}),
+                }
+                initial = {**item, "arguments": ""}
+            else:
+                initial = {**item, "content": []}
             events = (
-                {"type": "response.output_item.added", "item": {**item, "content": []}},
+                {"type": "response.output_item.added", "item": initial},
                 {"type": "response.output_item.done", "item": item},
                 {"type": "response.completed", "response": {"id": f"resp_{n}", "status": "completed",
                     "usage": {"input_tokens": 20, "output_tokens": 5, "total_tokens": 25}}},

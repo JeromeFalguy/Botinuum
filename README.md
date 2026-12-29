@@ -197,6 +197,83 @@ du profil s’applique. Le sandbox reste en `workspace-write` avec les
 approbations désactivées pour les réveils automatiques. Dans le terminal natif, Codex peut demander une approbation à l’utilisateur. Ce réglage concerne les commandes du bot. La
 connexion de Codex à son fournisseur de modèle est distincte.
 
+## Changer de moteur sans perdre ses fils
+
+Le changement s’effectue au niveau du bot, pas du processus en cours.
+Ferme le chat natif et traite les messages en attente avant de changer.
+La mission, la mémoire, les fichiers de travail, la todo et les journaux
+restent en place. Claude et Codex ne partagent pas un format de transcript :
+Botinuum ne prétend donc pas convertir leurs conversations. Chaque fil garde
+son identifiant natif par moteur. En revenant au moteur d’origine, il reprend
+le même identifiant (si la session existe toujours dans le profil).
+
+1. Demande à chaque fil existant de résumer son travail en cours : objectifs,
+   décisions, éléments traités, fichiers, actions restant à faire, questions.
+   Relis les résumés ; retire les secrets et les détails inutiles.
+   L’aperçu indique les fils (y compris archivés) dont la session nécessite
+   un résumé. Aucun modèle n’est appelé par la commande de changement.
+2. Enregistre ces résumés validés dans un fichier JSON, par exemple :
+
+   ```json
+   {
+     "main": "Objectif et décisions courantes. Prochaine action…",
+     "audit": "Audit en cours, fichiers concernés et reste à faire…"
+   }
+   ```
+3. Prévisualise puis applique explicitement le changement :
+
+   ```bash
+   botinuum bot switch-engine --dir "$BOT" --to codex
+   botinuum bot switch-engine --dir "$BOT" --to codex --handoff-file handoff.json
+   # Recopie le champ revision de l'aperçu que tu as lu et validé.
+   botinuum bot switch-engine --dir "$BOT" --to codex --handoff-file handoff.json --apply --expect claude --expect-revision REVISION
+   botinuum bot chat list --dir "$BOT" --json
+   ```
+
+Le premier appel, sans fichier, affiche les résumés manquants.
+L’aperçu détaillé affiche les identifiants source et cible, le résumé
+exact par fil, la base de todo retenue, les options source et une révision.
+Cette révision est exigée lors de la confirmation : un nouveau tour, une
+modification de la file, des fils, des réglages ou du fichier de reprise
+invalide l'ancien aperçu. Refais l'aperçu après toute modification. Un bot
+sans session peut changer sans fichier de reprise. Si une base personnalisée
+était utilisée, passe son chemin avec `--db` avant `bot switch-engine` :
+la commande ancre la base retenue pour les moteurs suivants. Vérifie le chemin
+dans l’aperçu. Après changement, une base différente est refusée.
+
+Le profil et `protectControl` ne changent pas. En profil dédié, le dossier
+de configuration du moteur cible est créé sans importer les identifiants
+de connexion du moteur précédent : utilise `bot login` si nécessaire.
+Le modèle et l’effort source sont archivés et retirés de la configuration
+active pour éviter d’envoyer un réglage incompatible au moteur cible.
+Configure les options du moteur cible après le changement ; une option
+réseau Codex précédemment choisie est restaurée et affichée à l’aperçu
+lors d’un retour à Codex. Si un fil Codex existe déjà, son mode de prompt
+d’origine est conservé.
+
+Le moteur initial conserve son `state.json` (et ceux des fils nommés).
+L’autre utilise `state-codex.json` ou `state-claude.json` suivant le cas.
+Utilise `bot status --json` et `bot chat list --json`, plutôt que de lire
+directement `state.json`, pour obtenir la session active. Le champ
+`engine_sessions` liste les références natives par moteur. Les anciens
+transcripts restent dans leurs profils respectifs ; `bot history` conserve
+les anciens journaux et renseigne désormais le moteur des nouveaux tours.
+Le dossier `switches/` contient les manifestes de changement, avec les
+résumés et références de session à cet instant. Évite de le versionner ou de
+le modifier, ainsi que le champ géré `engineSwitch` de `bot.json` : c’est
+ce dernier, écrit atomiquement, qui sélectionne la session active.
+Le résumé correspondant au fil est injecté comme donnée de reprise dans
+le contexte de chaque lancement, sans mêler les autres fils. Les messages
+postérieurs du fil priment sur ce résumé.
+
+Le changement n’exécute pas de tâche, ne crée aucune session native et ne
+déclenche pas de connexion au modèle. Une file avec un message en attente
+ou une exécution incertaine doit être traitée dans le moteur source avant
+de changer (`bot chat queue`, `bot chat drain`, ou relance explicite après
+vérification des effets éventuels). Un arrêt avant le commit de la
+configuration laisse l’ancien moteur actif ; les fichiers de préparation
+éventuels restent inactifs, et aucun transcript n’est supprimé.
+
 ## Conversations natives et fils par tâche
 
 `bot chat open` ouvre **le vrai terminal Claude Code ou Codex**, avec le
@@ -338,11 +415,12 @@ botinuum bot run --dir "$BOT" --prompt "Résume ta mission sans utiliser d’out
 Le profil dédié garde sa connexion et ses sessions sous `profile/`.
 Il utilise un HOME et un dossier moteur distincts, sans importer les variables
 d’identification de ton shell. Garde le binaire du moteur dans le PATH du
-compte de service, y compris dans cron. Pour Claude, `mcp.json` est vide à la
-création et le lanceur y ajoute uniquement sa todo locale.
-Ajoute-y les serveurs supplémentaires que tu veux autoriser à être chargés. Les politiques d’entreprise du moteur
-continuent de s’appliquer. Pour Codex, configure les extensions dans
-`profile/.codex/` après connexion. Botinuum ne lit ni ne copie les jetons.
+compte de service, y compris dans cron. Le bloc `mcpServers` de `bot.json`
+permet de sélectionner des serveurs locaux pour les deux moteurs (voir ci-dessous).
+Pour les anciens bots Claude dédiés, `mcp.json` reste compatible : ses serveurs
+sont conservés ; un doublon avec `bot.json` est refusé. Les politiques
+d’entreprise du moteur continuent de s’appliquer. Botinuum ne lit ni ne
+copie les jetons de connexion.
 
 **Protection des écritures.** Le profil dédié active `"protectControl": true`
 à la création ; le profil partagé peut l’activer aussi avec
@@ -408,6 +486,61 @@ la mission, la configuration, l’état et les journaux sont protégés et que
 les écritures dans `work/` fonctionnent. Teste ensuite la connexion et
 deux réveils réels avec ton moteur avant d’activer un cron.
 
+En profil dédié protégé, un tour Codex peut écrire dans `profile/.codex/`
+et les dossiers XDG de son profil, mais pas dans la configuration ni les
+transcripts Claude conservés dans le même bot après un changement de moteur.
+La connexion interactive explicite reste le parcours prévu pour les identifiants.
+
+## Création guidée et réglages du moteur
+
+Sans lancer de modèle et sans créer le dossier du bot, prépare un brouillon
+éditable à partir d'une description naturelle :
+
+```bash
+BOT="$HOME/bots-botinuum/revue"
+botinuum bot create --dir "$BOT" --id revue --agent claude --profile shared \
+  --mission "Préparer chaque matin les MRs les plus importantes à relire" > mission.md
+# Relis et corrige mission.md dans ton éditeur. Rien n'est encore créé.
+botinuum bot create --dir "$BOT" --id revue --agent claude --profile shared \
+  --draft mission.md --apply
+```
+
+`--mission-file description.md` évite de placer le texte en argument de commande.
+`--draft mission.md` sans `--apply` montre le Markdown exact sans écrire le bot.
+`--apply` exige le fichier relu et n'écrase jamais un dossier existant. `bot init`
+reste disponible pour la création directe avec le squelette historique.
+
+Pour une **reformulation assistée facultative**, ajoute `--assist-claude` au
+premier appel, avec Claude Code 2.1.353 et une clé API Anthropic explicitement
+disponible dans `ANTHROPIC_API_KEY`; la requête peut consommer tes crédits API.
+La proposition ne déclenche aucun bot. Le moteur du futur bot peut être Codex :
+l'assistant de rédaction est Claude, dans un répertoire temporaire, en mode
+bare avec outils désactivés, MCP vide, sans session persistée ni configuration
+personnelle ou d'un autre bot. Ce mode utilise une clé API, pas ton abonnement
+OAuth. Les éventuels réglages gérés par l'organisation au niveau système
+restent sous le contrôle de Claude Code. L'aperçu hors ligne ne nécessite
+aucun abonnement, clé, réseau ni moteur installé. Aucun appel n'est effectué
+lors de la confirmation du brouillon.
+
+Les réglages peuvent être saisis dans `bot.json` ou modifiés avec :
+
+```bash
+botinuum bot configure --dir "$BOT" --model sonnet --reasoning-effort high
+botinuum bot configure --dir "$BOT"   # affiche les overrides actuels
+botinuum bot configure --dir "$BOT" --clear-model --clear-reasoning-effort
+```
+
+Les clés JSON sont `model` et `reasoningEffort`, facultatives. Claude accepte
+`low`, `medium`, `high`, `xhigh`, `max` ; Codex accepte `none`,
+`minimal`, `low`, `medium`, `high`, `xhigh`. Le moteur et le modèle
+choisis doivent effectivement supporter l'effort demandé. Le lanceur ne
+vérifie pas les droits de ton compte ou la disponibilité des modèles.
+Les overrides s'appliquent au démarrage ou à la reprise, en chat natif et
+en réveil, sans remplacer la session ; un réglage absent laisse le moteur
+choisir selon ses propres préférences et l'état de sa session.
+Ne modifie pas les réglages pendant un tour ; `bot configure` prend le
+verrou et conserve les autres clés du fichier.
+
 ## Mission et prompt système
 
 Dans `bot.json`, `"systemPromptMode": "append"` est le mode par défaut,
@@ -422,6 +555,97 @@ pour un bot au rôle spécialisé :
 Changer de mode ne modifie pas les permissions du moteur. La mission n’est
 pas un verrou : pour un bot de revue incapable de publier, donne-lui un
 accès GitLab en lecture seule. La logique MR ne fait pas partie de Botinuum.
+
+### Compétences propres au bot
+
+Dépose les compétences à charger dans le dossier du bot, par exemple :
+
+```text
+mon-bot/
+  SOUL.md
+  skills/
+    revue/
+      SKILL.md
+      guide.md
+    synthese/
+      SKILL.md
+```
+
+Le contenu des `SKILL.md` est ajouté au contexte de Claude et de Codex,
+dans l'ordre alphabétique, lors de chaque lancement (chat natif ou réveil).
+Une compétence est un dossier contenant un fichier ordinaire `SKILL.md`
+non vide. Les autres fichiers de la compétence peuvent être consultés
+par le moteur si nécessaire ; ils ne sont pas injectés automatiquement.
+Les liens symboliques sont refusés et l'ensemble des compétences est limité
+à 64 Kio. Sur un bot protégé, `skills/` se trouve à côté de `SOUL.md`,
+hors du dossier `work/` inscriptible. Une modification est prise en compte
+au prochain lancement, pas au milieu d'un terminal déjà ouvert.
+
+### Serveurs MCP propres au bot
+
+Ajoute un objet `mcpServers` dans le fichier JSON de chaque bot. Par exemple,
+pour lancer un serveur stdio déjà installé dont le programme attend une
+variable `API_TOKEN` :
+
+```json
+{
+  "mcpServers": {
+    "inventaire": {
+      "command": "/usr/local/bin/mon-serveur-mcp",
+      "args": ["--stdio"],
+      "envFrom": {"API_TOKEN": "MON_TOKEN_INVENTAIRE"}
+    }
+  }
+}
+```
+
+Dans le shell ou le compte qui lancera Botinuum, définis la variable
+`MON_TOKEN_INVENTAIRE` par ton gestionnaire de secrets habituel. Le champ
+`envFrom` associe des **noms** de variables, pas leurs valeurs. Une variable
+requise absente annule le lancement. Les arguments du programme ne sont pas
+un canal de secrets : ne mets pas de jeton dans `args` (les arguments de
+ce programme resteraient visibles au système). Le lanceur transmet les
+valeurs sélectionnées à l'environnement du moteur, y compris en profil
+dédié ; elles ne figurent pas dans les arguments du moteur ni dans la
+configuration MCP générée. Un processus exécuté sous le même compte
+peut potentiellement lire cet environnement. Ceci n'est pas un coffre-fort.
+
+Le nom du serveur est composé de lettres, chiffres, tirets et underscores.
+`botinuum_todo` et le préfixe `btu_` sont réservés ; cette todo locale est ajoutée dans les deux
+moteurs et ses outils sont utilisables sans approbation supplémentaire.
+Un serveur propre au bot est un programme exécuté explicitement dans
+le dossier de travail, pas une permission automatique sur ses outils.
+Claude conserve les règles de permissions du moteur (et notamment les
+règles déjà choisies en profil partagé). Codex configure la demande
+d'approbation des outils des serveurs propres au bot ; un réveil sans
+utilisateur ne l'accorde pas en son nom. Si tu veux autoriser explicitement
+un outil dans les réveils autonomes, ajoute par exemple
+`"allowedTools": ["list_items"]` à l'entrée de ce serveur. Seuls ces noms
+exacts reçoivent une autorisation supplémentaire ; aucun wildcard.
+Vérifie les effets réels de chaque outil avant de le sélectionner.
+Botinuum refuse un nom de serveur
+déjà présent dans le profil Codex, car le moteur fusionnerait les deux
+configurations. Les réglages natifs et les plugins distincts du profil
+restent en vigueur.
+Pour Claude, les serveurs communs portent un nom natif généré
+`btu_<nom>_<empreinte>` lié au dossier, à l'identité du bot et à la
+configuration exacte du serveur. Une permission antérieure sur un serveur
+natif homonyme ou une ancienne définition ne s'applique donc pas par erreur.
+Le nom logique dans `bot.json` reste inchangé.
+
+
+Seuls les serveurs MCP stdio sont pris en charge dans ce bloc commun.
+Pour un serveur HTTP, conserve sa configuration native dans le profil
+du moteur ou utilise volontairement un adaptateur stdio installé par toi.
+Ce choix ne lance aucun service distant ni ne télécharge de programme.
+Les serveurs MCP locaux héritent de la protection Landlock du lanceur
+lorsqu'elle est activée. Ils peuvent cependant avoir leurs propres accès
+réseau : `codexNetworkAccess` concerne le sandbox des commandes Codex et ne
+constitue pas un pare-feu pour un serveur MCP. Ne sélectionne que des
+programmes de confiance, avec les droits strictement nécessaires. Si tu
+modifies un serveur pendant un chat ouvert, ferme puis rouvre le chat pour
+appliquer les nouveaux paramètres : un redémarrage du serveur avec les
+anciens secrets est refusé.
 
 ## Réveils automatiques, inspection et notifications
 
@@ -525,6 +749,16 @@ La durée est exprimée en jours de 24 h à partir du passage à `done`, pas de 
 ## Tests
 
 `cargo test --workspace --locked` teste les deux packages. Les tests de la CLI couvrent l’état, isolation par bot, persistance, rétention, contexte et écritures concurrentes. Le parcours du lanceur utilise un faux exécutable Claude : deux réveils, soul modifiée, todo accessible et même ID de session. Le lanceur Codex est testé avec un faux serveur JSON-RPC (création, reprise, mission actualisée et refus de changer le moteur). Le comportement des modèles se valide séparément avec les essais ci-dessus.
+
+La CI actuelle installe les versions natives épinglées Claude Code
+2.1.353 et Codex CLI 0.149.0. Elle contrôle le formatage, Clippy, toute
+la suite Rust avec Landlock exigé, puis lance des fournisseurs simulés
+sur loopback uniquement : création guidée sans outils, reprise
+native/réveil avec modèle/effort actualisés, compétences et MCP propres au
+bot, autorisation explicite des outils MCP, et aller-retour sur un bot
+protégé entre Claude et Codex avec les identifiants de session conservés.
+Les scripts Python sous `tests/` servent uniquement à piloter ces essais
+de CLI natives ; aucun runtime Python n'est requis pour Botinuum.
 
 Vérification de la v0.7.0 : 29 tests Rust, avec le relais relié au
 binaire cœur compilé, et contrôles de format et Clippy. Le vrai binaire

@@ -18,6 +18,8 @@ import shutil
 import subprocess
 import tempfile
 import threading
+
+from mcp_smoke_fixture import add_bot_tools, assert_bot_tools
 import time
 
 import pexpect
@@ -72,7 +74,13 @@ def smoke(binary, claude, profile, protect, root, requests, server_url):
         ],
         env=env, check=True, timeout=15,
     )
+    def model_settings(model, effort):
+        subprocess.run([binary, "bot", "configure", "--dir", bot, "--model", model, "--reasoning-effort", effort],
+                       env=env, check=True, timeout=15)
+
+    model_settings("claude-sonnet-4-6", "low")
     work = bot / "work" if protect else bot
+    add_bot_tools(bot, binary, env)
     if profile == "dedicated":
         home = bot / "profile"
     cfg = home / ".claude"
@@ -152,12 +160,14 @@ def smoke(binary, claude, profile, protect, root, requests, server_url):
     original_id = session_id()
     transcript = list((cfg / "projects").glob(f"*/{original_id}.jsonl"))
     assert len(transcript) == 1
+    model_settings("claude-opus-4-6", "high")
     soul.write_text("CUMIN-WAKE", encoding="utf-8")
     subprocess.run(
         [binary, "bot", "run", "--prompt", "HEADLESS-SENTINEL", "--dir", bot, "--json"],
         env=env, cwd=work, check=True, timeout=45,
     )
     assert session_id() == original_id
+    model_settings("claude-sonnet-4-6", "medium")
     soul.write_text("GINGER-NATIVE-RESUME", encoding="utf-8")
     native("NATIVE-FINAL-SENTINEL")
     assert session_id() == original_id
@@ -188,6 +198,20 @@ def smoke(binary, claude, profile, protect, root, requests, server_url):
         "NATIVE-INITIAL-SENTINEL" in body and "HEADLESS-SENTINEL" in body
         and "GINGER-NATIVE-RESUME" in body for body in final
     ), "Native resume did not receive prior headless turn and fresh SOUL"
+    exact_turns = []
+    for candidates, marker, model, effort in ((initial, "PAPRIKA-NATIVE", "claude-sonnet-4-6", "low"),
+                                               (middle, "CUMIN-WAKE", "claude-opus-4-6", "high"),
+                                               (final, "GINGER-NATIVE-RESUME", "claude-sonnet-4-6", "medium")):
+        # The prior user messages also appear in later requests. Match the
+        # freshly injected mission in the current system prompt, not history.
+        exact = [body for body in candidates if marker in json.dumps(json.loads(body).get("system"))]
+        assert exact, (marker, "no current-system mission")
+        payload = json.loads(exact[-1])
+        assert payload["model"] == model, payload["model"]
+        assert payload["output_config"]["effort"] == effort, payload["output_config"]
+        exact_turns.append(exact[-1])
+    assert_bot_tools(exact_turns, work)
+    assert all("mcp__btu_inventory_" in body for body in exact_turns), "Common MCP tools missing from Claude model context"
     print(f"{profile}, protected={protect}: native/headless/native same session {original_id}")
 
 

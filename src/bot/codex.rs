@@ -1,4 +1,7 @@
-use super::{Agent, BotConfig, COMMON, PromptMode, Session, preamble_text, put_json, read_text};
+use super::{
+    Agent, BotConfig, COMMON, PromptMode, Session, bot_tools, put_json, read_text,
+    thread_preamble_text,
+};
 use crate::store::Result;
 use serde_json::{Value, json};
 use std::{
@@ -138,11 +141,12 @@ impl Drop for AppServer {
 }
 
 impl AppServer {
-    fn start(launch: &super::launch::Launch, id: &str) -> Result<Self> {
-        let mut child = launch
-            .command("codex")
+    fn start(launch: &super::launch::Launch, config: &BotConfig) -> Result<Self> {
+        let mut cmd = launch.command("codex");
+        bot_tools::configure_env(&mut cmd, config)?;
+        let mut child = cmd
             .arg("app-server")
-            .env("BOTINUUM_BOT", id)
+            .env("BOTINUUM_BOT", &config.id)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::null())
@@ -157,8 +161,8 @@ impl AppServer {
         })
     }
 
-    fn initialize(launch: &super::launch::Launch, id: &str) -> Result<Self> {
-        let mut server = Self::start(launch, id)?;
+    fn initialize(launch: &super::launch::Launch, config: &BotConfig) -> Result<Self> {
+        let mut server = Self::start(launch, config)?;
         server.call(
             1,
             "initialize",
@@ -225,7 +229,13 @@ impl AppServer {
     }
 }
 
-fn thread_params(launch: &super::launch::Launch, config: &BotConfig, doc: bool) -> Value {
+fn thread_params(
+    dir: &Path,
+    db: &Path,
+    launch: &super::launch::Launch,
+    config: &BotConfig,
+    doc: bool,
+) -> Result<Value> {
     let mut params = json!({
         "cwd": launch.work,
         "sandbox": "workspace-write",
@@ -236,11 +246,20 @@ fn thread_params(launch: &super::launch::Launch, config: &BotConfig, doc: bool) 
     if let Some(network_access) = config.codex_network_access {
         params["config"]["sandbox_workspace_write.network_access"] = json!(network_access);
     }
+    if let Some(model) = &config.model {
+        params["model"] = json!(model);
+    }
+    if let Some(effort) = &config.reasoning_effort {
+        params["config"]["model_reasoning_effort"] = json!(effort);
+    }
     if doc {
         params["config"]["project_root_markers"] = json!(["bot.json"]);
         params["config"]["project_doc_max_bytes"] = json!(DOC_BUDGET);
     }
-    params
+    for (key, value) in bot_tools::codex_overrides(dir, db, config)? {
+        params["config"][key] = value;
+    }
+    Ok(params)
 }
 
 fn thread_id(thread: &Value) -> Result<Uuid> {
@@ -271,7 +290,8 @@ pub(super) fn interactive(
     state_path: &Path,
     session: &mut Option<Session>,
 ) -> Result<()> {
-    let instructions = preamble_text(dir, &launch.work, db, &config.id)?;
+    let instructions = thread_preamble_text(dir, &launch.work, db, config, state_path)?;
+    bot_tools::check_codex_servers(launch, config)?;
     // New Codex releases can reuse a daemon which may not have inherited the launcher
     // protection. Force a fresh local engine wherever the documented flag is supported.
     // Codex 0.149 has no --no-daemon flag; its TUI skips implicit daemon reuse
@@ -298,8 +318,8 @@ pub(super) fn interactive(
     prepare_doc(dir, &launch.work, &instructions, true)?;
 
     if session.is_none() {
-        let mut server = AppServer::initialize(launch, &config.id)?;
-        let mut params = thread_params(launch, config, true);
+        let mut server = AppServer::initialize(launch, config)?;
+        let mut params = thread_params(dir, db, launch, config, true)?;
         params["ephemeral"] = json!(false);
         if config.system_prompt_mode == PromptMode::Replace {
             params["baseInstructions"] = json!(COMMON);
@@ -321,8 +341,8 @@ pub(super) fn interactive(
         drop(server);
         // Verify a different process can find precisely this thread. Never use --last
         // or fall back to a new session when resuming an existing Botinuum conversation.
-        let mut verifier = AppServer::initialize(launch, &config.id)?;
-        let mut resume_params = thread_params(launch, config, true);
+        let mut verifier = AppServer::initialize(launch, config)?;
+        let mut resume_params = thread_params(dir, db, launch, config, true)?;
         resume_params["threadId"] = json!(id);
         let persisted = verifier.call(2, "thread/resume", resume_params, |_| {})?;
         if thread_id(&persisted)? != id {
@@ -357,6 +377,18 @@ pub(super) fn interactive(
             "sandbox_workspace_write.network_access={network_access}"
         ));
     }
+    if let Some(model) = &config.model {
+        cmd.arg("--model").arg(model);
+    }
+    if let Some(effort) = &config.reasoning_effort {
+        cmd.arg("-c")
+            .arg(format!("model_reasoning_effort=\"{effort}\""));
+    }
+    bot_tools::configure_env(&mut cmd, config)?;
+    for (key, value) in bot_tools::codex_overrides(dir, db, config)? {
+        // These are primitive TOML-compatible JSON values, never credentials.
+        cmd.arg("-c").arg(format!("{key}={value}"));
+    }
     if no_daemon {
         cmd.arg("--no-daemon");
     }
@@ -385,11 +417,11 @@ pub(super) fn run(
     session: &mut Option<Session>,
     message: &str,
 ) -> Result<String> {
-    let id = &config.id;
-    let instructions = preamble_text(dir, &launch.work, db, id)?;
+    let instructions = thread_preamble_text(dir, &launch.work, db, config, state_path)?;
+    bot_tools::check_codex_servers(launch, config)?;
     let doc = prepare_doc(dir, &launch.work, &instructions, false)?;
-    let mut server = AppServer::initialize(launch, id)?;
-    let mut params = thread_params(launch, config, doc);
+    let mut server = AppServer::initialize(launch, config)?;
+    let mut params = thread_params(dir, db, launch, config, doc)?;
     let method = if let Some(existing) = session {
         params["threadId"] = json!(existing.session_id);
         "thread/resume"
@@ -420,25 +452,27 @@ pub(super) fn run(
 
     // One turn per process; some notifications can precede the turn/start response.
     let mut early = Vec::new();
-    let result = server.call(
-        3,
-        "turn/start",
-        json!({
-            "threadId": thread_id,
-            "input": [
-                {"type": "text", "text": format!("[Contexte Botinuum]\n{}\n[/Contexte Botinuum]\n\n", serde_json::to_string(&instructions)?), "text_elements": []},
-                {"type": "text", "text": message, "text_elements": []}
-            ]
-        }),
-        |n| {
-            if matches!(
-                n["method"].as_str(),
-                Some("item/completed" | "turn/completed")
-            ) {
-                early.push(n);
-            }
-        },
-    )?;
+    let mut turn_params = json!({
+        "threadId": thread_id,
+        "input": [
+            {"type": "text", "text": format!("[Contexte Botinuum]\n{}\n[/Contexte Botinuum]\n\n", serde_json::to_string(&instructions)?), "text_elements": []},
+            {"type": "text", "text": message, "text_elements": []}
+        ]
+    });
+    if let Some(model) = &config.model {
+        turn_params["model"] = json!(model);
+    }
+    if let Some(effort) = &config.reasoning_effort {
+        turn_params["effort"] = json!(effort);
+    }
+    let result = server.call(3, "turn/start", turn_params, |n| {
+        if matches!(
+            n["method"].as_str(),
+            Some("item/completed" | "turn/completed")
+        ) {
+            early.push(n);
+        }
+    })?;
     let turn_id = result["turn"]["id"]
         .as_str()
         .ok_or("Tour Codex sans identifiant.")?;

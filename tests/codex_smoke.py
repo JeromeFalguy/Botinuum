@@ -12,6 +12,8 @@ import subprocess
 import tempfile
 import threading
 
+from mcp_smoke_fixture import add_bot_tools, assert_bot_tools
+
 
 def smoke(binary, provider_url, requests, root, mode):
     home = root / "codex-home"
@@ -26,10 +28,11 @@ wire_api = "responses"
 ''',
         encoding="utf-8",
     )
-    env = dict(os.environ, CODEX_HOME=str(home), NO_PROXY="localhost,127.0.0.1",
-               no_proxy="localhost,127.0.0.1")
-    for key in ("OPENAI_API_KEY", "CODEX_API_KEY", "CODEX_THREAD_ID", "CODEX_SESSION_ID"):
-        env.pop(key, None)
+    local_home = root / "home"
+    local_home.mkdir()
+    env = {"PATH": os.environ["PATH"], "HOME": str(local_home), "CODEX_HOME": str(home),
+           "LANG": "C.UTF-8", "TERM": "xterm-256color",
+           "NO_PROXY": "localhost,127.0.0.1", "no_proxy": "localhost,127.0.0.1"}
     bot = root / "bot"
     subprocess.run(
         [binary, "bot", "init", "--agent", "codex", "--id", "smoke", "--dir", bot],
@@ -41,6 +44,7 @@ wire_api = "responses"
         "signal": {"type": "event", "prompt": "Quel mot avais-je demandé de retenir ?"}
     })
     config_path.write_text(json.dumps(cfg), encoding="utf-8")
+    add_bot_tools(bot, binary, env)
     requests.clear()
     ids = []
     for mission, args in (
@@ -55,6 +59,8 @@ wire_api = "responses"
         ids.append(json.loads((bot / "state.json").read_text())["session_id"])
     assert ids[0] == ids[1] and len(requests) == 2, (ids, len(requests))
     first, second = [json.dumps(b, ensure_ascii=False) for b in requests]
+    assert_bot_tools([first, second], bot)
+    assert all("mcp__inventory__" in body and "mcp__botinuum_todo__" in body for body in (first, second))
     assert "PAPRIKA" in first and "CUMIN" in second
     assert "LUCIOLE" in second and "Réponse locale 1" in second
     assert "Ce dossier est ton espace" in first and "items.sqlite" in second

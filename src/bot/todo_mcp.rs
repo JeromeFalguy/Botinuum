@@ -23,24 +23,37 @@ pub(super) fn claude_config(db: &Path, bot: &str, mut config: Value) -> Result<N
     if servers.contains_key(SERVER) {
         return Err("Le serveur MCP botinuum_todo est réservé au lanceur.".into());
     }
-    let exe = std::env::current_exe()?;
-    let executable = exe
-        .to_str()
-        .ok_or("Le chemin de Botinuum doit être en UTF-8.")?;
-    let db = db
-        .to_str()
-        .ok_or("Le chemin de la todo doit être en UTF-8.")?;
+    let (command, args) = server_command(db, bot)?;
     servers.insert(
         SERVER.into(),
         json!({
-            "type":"stdio", "command":executable,
-            "args":["--db",db,"--bot",bot,"todo-mcp"]
+            "type":"stdio", "command":command, "args":args
         }),
     );
     let mut f = NamedTempFile::new()?;
     serde_json::to_writer(f.as_file_mut(), &config)?;
     f.flush()?;
     Ok(f)
+}
+
+pub(super) fn server_command(db: &Path, bot: &str) -> Result<(String, Vec<String>)> {
+    let executable = std::env::current_exe()?
+        .into_os_string()
+        .into_string()
+        .map_err(|_| "Le chemin de Botinuum doit être en UTF-8.")?;
+    let db = db
+        .to_str()
+        .ok_or("Le chemin de la todo doit être en UTF-8.")?;
+    Ok((
+        executable,
+        vec![
+            "--db".into(),
+            db.into(),
+            "--bot".into(),
+            bot.into(),
+            "todo-mcp".into(),
+        ],
+    ))
 }
 
 pub(super) fn permissions() -> String {

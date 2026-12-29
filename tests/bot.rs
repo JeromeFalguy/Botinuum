@@ -348,6 +348,7 @@ fn codex_uses_the_same_thread_with_refreshed_instructions() {
     let fixture = a.temp.path().join("codex");
     fs::write(&fixture, r#"#!/bin/sh
 set -eu
+if [ "$*" = 'mcp list --json' ]; then echo '[]'; exit 0; fi
 test "$*" = app-server
 test "$BOTINUUM_BOT" = codex-revue
 test -f AGENTS.md
@@ -418,7 +419,15 @@ done
     fs::write(dir.join("SOUL.md"), "CUMIN").unwrap();
     set_network(None);
     succeeded(run().output().unwrap());
-    assert!(params().get("config").is_none());
+    assert!(
+        params()["config"]
+            .get("sandbox_workspace_write.network_access")
+            .is_none()
+    );
+    assert_eq!(
+        params()["config"]["mcp_servers.botinuum_todo.default_tools_approval_mode"],
+        "approve"
+    );
     set_network(Some(false));
     failed(
         run().env("TEST_FAILURE", "1").output().unwrap(),
