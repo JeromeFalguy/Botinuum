@@ -46,6 +46,9 @@ jobs:
       - name: Native Claude, simulated model only
         run: |
           "$RUNNER_TEMP/test-venv/bin/python" tests/claude_interactive_smoke.py target/debug/botinuum --claude "$(command -v claude)" --profile dedicated --protect-control
+      - name: Chat automation proposal, simulated Claude model only
+        run: |
+          "$RUNNER_TEMP/test-venv/bin/python" tests/automation_proposal_smoke.py target/debug/botinuum --protect-control
       - name: Shared Claude MCP approval isolation, simulated model only
         run: python3 tests/claude_mcp_namespace_smoke.py target/debug/botinuum
       - name: Headless Codex, simulated model only

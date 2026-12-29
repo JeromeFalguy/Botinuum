@@ -135,13 +135,18 @@ du LAN ne le sont pas. Aucune exposition ni installation n’est automatique.
 La réception répond vite : `202 queued` après écriture du résumé dans la
 file. `200 ignored` signifie que l’événement ne correspond pas à la route
 (y compris un ping GitHub) ; `200 duplicate` qu’il a déjà été mis en file.
-Le worker fait jusqu’à cinq tentatives espacées et rapporte son état sans
-journaliser les payloads d’origine. Un statut `done` indique que Botinuum a
-accepté le réveil ; un pré-check peut l’avoir ignoré volontairement. En cas
-de crash, Botinuum déduplique encore le réveil par ID. Ce n’est pas une
-garantie « exactement une fois » si le modèle a agi avant un crash. La file
-est locale, plafonnée à 1 000 réveils en attente. Un worker par fichier
-SQLite ; pas de purge automatique des entrées ou des échecs.
+Le worker fait jusqu’à cinq tentatives espacées pour les échecs réels et
+rapporte son état sans journaliser les payloads d’origine. Un bot occupé
+ou mis en pause renvoie `busy` ou `paused` : le relais conserve l'événement
+en attente, le réessaie après 30 s sans consommer de tentative, et traite
+les autres événements éligibles. Mets à jour les deux binaires pour cette
+compatibilité. Un statut `done` indique que Botinuum a accepté le réveil ;
+un pré-check peut l’avoir ignoré volontairement. En cas de crash, Botinuum
+déduplique le réveil par ID ; un résultat de tour inconnu demande une
+relance explicite du propriétaire. Ce n’est pas une garantie « exactement
+une fois » si le modèle a agi avant un crash. La file est locale, plafonnée
+à 1 000 réveils en attente. Un worker par fichier SQLite ; pas de purge
+automatique des entrées ou des échecs.
 
 ```bash
 botinuum-relay --config "$HOME/botinuum-relay.json" status

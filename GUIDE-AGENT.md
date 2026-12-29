@@ -36,3 +36,17 @@ Dans cet exemple, `botinuum` est dans le PATH. Sinon, remplace-le par son chemin
 | Rouvrir une tâche | `botinuum --bot mon-bot reopen 1 --json` |
 
 Remplace `1` par l’identifiant réellement renvoyé. Le titre et la clé sont obligatoires pour `add`. `--url`, `--priority` et `--notes-file` sont facultatifs. `list --state all` inclut les items terminés.
+
+
+## Proposer une automatisation (bot lancé par Botinuum)
+
+Si le propriétaire demande un réveil automatique, traduis sa demande en
+règle : nom, type schedule/event, prompt, planning UTC à cinq champs si
+nécessaire, précondition, fil et destination. Utilise l'outil MCP scoped
+`botinuum_todo.propose_automation` pour produire le brouillon. Il ne fait
+aucun appel de modèle, n'enregistre pas la règle et n'exécute aucune commande.
+Présente le brouillon et son UUID ; demande au propriétaire de fermer le
+chat puis d'utiliser `botinuum bot automation-proposal preview --id UUID`
+et `apply --id UUID --expect REVISION` depuis sa CLI. Ne confirme pas
+toi-même et ne modifie pas bot.json. Les commandes et destinations
+proposées sont soumises à la confirmation humaine, tout comme l'horaire.

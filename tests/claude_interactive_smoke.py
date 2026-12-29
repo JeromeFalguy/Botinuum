@@ -162,10 +162,53 @@ def smoke(binary, claude, profile, protect, root, requests, server_url):
     assert len(transcript) == 1
     model_settings("claude-opus-4-6", "high")
     soul.write_text("CUMIN-WAKE", encoding="utf-8")
+    # Exercise the actual host scheduler (not an externally supplied cron or
+    # direct wake command) through a protected native-session continuation.
     subprocess.run(
-        [binary, "bot", "run", "--prompt", "HEADLESS-SENTINEL", "--dir", bot, "--json"],
-        env=env, cwd=work, check=True, timeout=45,
+        [binary, "bot", "chat", "new", "--dir", bot, "--name", "scheduler-results"],
+        env=env, cwd=work, check=True, timeout=15,
     )
+    config_path = bot / "bot.json"
+    config = json.loads(config_path.read_text(encoding="utf-8"))
+    config["triggers"]["native-continuation"] = {
+        "type": "schedule", "prompt": "HEADLESS-SENTINEL",
+        "schedule": {"cron": "* * * * *", "timezone": "UTC"},
+        "preCheck": {"type": "command", "command": "/bin/sh",
+                     "args": ["-c", "printf scheduler-check; test -f MEMORY.md"],
+                     "timeoutSeconds": 3},
+        "destination": {"type": "thread", "thread": "scheduler-results"},
+    }
+    config_path.write_text(json.dumps(config), encoding="utf-8")
+    scheduled = subprocess.run(
+        [binary, "bot", "scheduler", "tick", "--root", root, "--json"],
+        env=env, cwd=work, check=True, timeout=45, capture_output=True, text=True,
+    )
+    report = json.loads(scheduled.stdout)
+    assert len(report) == 1 and report[0]["directory"] == str(bot), report
+    events = report[0]["events"]
+    assert len(events) == 1 and events[0]["status"] == "finished", report
+    assert events[0]["trigger"] == "native-continuation", report
+    scheduled_runs = [
+        run for run in (json.loads(path.read_text(encoding="utf-8"))
+                        for path in (bot / "runs").glob("*.json"))
+        if run.get("trigger_name") == "native-continuation"
+    ]
+    assert len(scheduled_runs) == 1, scheduled_runs
+    assert scheduled_runs[0]["status"] == "succeeded", scheduled_runs
+    assert scheduled_runs[0]["scheduled_at_unix"] == events[0]["scheduled_at_unix"], scheduled_runs
+    assert scheduled_runs[0]["session_id"] == original_id, scheduled_runs
+    precheck = scheduled_runs[0]["precheck"]
+    assert precheck["decision"] == "allowed", precheck
+    assert precheck["command"]["status"] == "succeeded", precheck
+    assert precheck["command"]["stdout"] == "scheduler-check", precheck
+    run_id = scheduled_runs[0]["id"]
+    delivery = json.loads((bot / "deliveries" / f"{run_id}.json").read_text(encoding="utf-8"))
+    assert delivery["report"]["status"] == "delivered", delivery
+    assert delivery["report"]["attempts"] == 1, delivery
+    inbox = json.loads((bot / "deliveries" / "threads" / "scheduler-results" / f"{run_id}.json").read_text(encoding="utf-8"))
+    assert inbox == delivery["envelope"], inbox
+    assert inbox["source_thread"] == "main" and "LOCAL-ANSWER" in inbox["response"], inbox
+    assert not (bot / "chats" / "scheduler-results" / "state.json").exists(), "Result delivery must not run a model turn"
     assert session_id() == original_id
     model_settings("claude-sonnet-4-6", "medium")
     soul.write_text("GINGER-NATIVE-RESUME", encoding="utf-8")

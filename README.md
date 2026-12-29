@@ -296,8 +296,8 @@ botinuum bot chat open --dir "$BOT" --thread audit        # même conversation
 - Les bots existants conservent leur `state.json` pour le fil `main`.
   Les autres fils ont un identifiant indépendant dans
   `chats/<nom>/state.json` ; chacun partage SOUL, MEMORY, todo et profil.
-  La configuration des déclencheurs continue à pointer sur `main` (le
-  choix du fil par déclencheur appartient au chantier automatisations).
+  Les déclencheurs continuent de viser `main` par défaut. Ils peuvent aussi
+  cibler un fil existant ou ouvrir un nouveau fil par exécution.
 - Aucun historique n'est supprimé par l'archivage. Un fil archivé doit être
   rouvert avant de recevoir de nouveaux messages ; `bot reset-session
   --thread audit --expect ID` permet, distinctement, de repartir d'une
@@ -649,20 +649,40 @@ anciens secrets est refusé.
 
 ## Réveils automatiques, inspection et notifications
 
-Configure des déclencheurs dans `bot.json` (voir [l’exemple complet](examples/bot.json)).
-Un déclencheur contient un `type` (`schedule` ou `event`), un `prompt` et,
-facultativement, un `preCheck` :
+Configure les règles dans `bot.json` (voir [l’exemple complet](examples/bot.json)).
+Chaque déclencheur contient un `type` (`schedule` ou `event`), un `prompt`
+et, facultativement, `schedule`, `paused`, `preCheck`, `thread` et
+`destination`. Un ancien déclencheur de type schedule sans bloc `schedule`
+reste utilisable via cron externe ou appel direct : le planning intégré
+ne l'exécute pas de lui-même.
 
-- `{"type":"todoOpen"}` : il doit exister au moins un item ouvert pour ce bot.
-  La vérification ne crée pas de base si elle n’existe pas.
-- `{"type":"fileExists","path":"pret"}` : un fichier ordinaire nommé `pret`
-  doit exister dans le dossier du bot. Le chemin doit être relatif, sans lien
-  symbolique. Un service distinct peut créer ce témoin selon ses propres règles.
-- Sans pré-check, le réveil est lancé. Aucun de ces checks n’appelle un modèle.
-  Un pré-check qui ne passe pas est journalisé en `skipped`. Un pré-check
-  cassé produit `precheck_error` et un code de sortie non nul.
+```json
+{
+  "triggers": {
+    "matin": {
+      "type": "schedule",
+      "prompt": "Examine les items ouverts. N'en ferme aucun.",
+      "schedule": {"cron": "0 8 * * 1-5", "timezone": "UTC"},
+      "preCheck": {"type": "todoOpen"},
+      "thread": {"type": "new"},
+      "destination": {"type": "notification"}
+    },
+    "signal": {
+      "type": "event",
+      "prompt": "Prépare une relecture.",
+      "thread": {"type": "main"},
+      "preCheck": {"type": "fileExists", "path": "pret"}
+    }
+  }
+}
+```
+
+Insère uniquement le bloc `triggers` dans le fichier existant : garde
+l'identité, le moteur, le profil et les autres réglages du bot.
 
 ```bash
+botinuum bot automation validate --dir "$BOT"
+botinuum bot automation list --dir "$BOT" --json
 botinuum bot wake --dir "$BOT" --trigger matin --json
 botinuum bot wake --dir "$BOT" --trigger signal --event-id reception-42 --json
 botinuum bot list --root "$(dirname "$BOT")" --json
@@ -670,71 +690,285 @@ botinuum bot status --dir "$BOT" --json
 botinuum bot history --dir "$BOT" --limit 10 --json
 ```
 
-**À heure fixe :** ajoute par exemple cette entrée avec `crontab -e`, une
-fois le premier essai manuel réussi. Remplace les chemins, vérifie le fuseau
-et utilise le même compte Linux, le même `HOME` et le même `CODEX_HOME` si
-tu en as personnalisé un. Ajoute le répertoire du moteur au `PATH` réel de
-cron (le compte doit déjà être connecté à Codex ou Claude Code).
+### Planning intégré à l’hôte
 
-```cron
-PATH=/home/moi/.local/bin:/home/moi/.cargo/bin:/usr/local/bin:/usr/bin:/bin
-0 8 * * 1-5 /home/moi/.cargo/bin/botinuum bot wake --dir /home/moi/bots-botinuum/revue-codex --trigger matin --json >> /home/moi/botinuum-cron.log 2>&1
+```bash
+ROOT="$(dirname "$BOT")"
+botinuum bot scheduler tick --root "$ROOT" --json  # une passe, lance les échéances dues
+botinuum bot scheduler serve --root "$ROOT" --interval-seconds 10
 ```
 
-L’hôte et le service cron doivent être en fonctionnement. Le planning n’est
-pas embarqué dans Botinuum : s’il doit fonctionner PC éteint, installe
-Botinuum et le moteur sur une machine qui reste allumée. Le même appel CLI
-fonctionne aussi dans un service ou un timer systemd.
+Le planning lit les bots directement sous `ROOT`, sans serveur HTTP ni
+nouveau runtime. Il utilise un cron à **cinq champs numériques en UTC**
+(minute, heure, jour du mois, mois, jour de semaine). Le fuseau est UTC par
+défaut et seul UTC est accepté : pas de noms de jours/mois, secondes,
+macros `@daily` ou changement automatique heure été/hiver. Listes,
+plages, pas (`*/15`) et dimanche 0 ou 7 sont pris en charge. Comme cron
+Vixie, si les deux champs de jour sont restreints (aucun ne commence par
+`*`), un seul des deux doit correspondre. Exemple : 8h UTC correspond à
+9h à Paris en hiver et 10h en été.
 
-**Sur événement :** Botinuum avertit sur stderr quand un événement lance
-un bot en profil partagé. Ce bot utilise les outils et réglages habituels
-de l’utilisateur. Choisis un profil dédié pour les événements externes.
-Un script ou service de confiance sur l’hôte appelle
-`bot wake` avec le nom configuré et un ID externe stable. L’ID est traité
-comme une donnée, pas comme une consigne. `--event-data fichier.json` permet
-de transmettre un petit objet JSON (16 Kio maximum), séparé de la consigne
-et omis des journaux Botinuum. Rejouer le même ID sur le même
-déclencheur renvoie `duplicate` après un succès ou un saut ; après un échec,
-il peut être rejoué. Deux réveils du même bot ne tournent pas simultanément.
-Le service appelant doit réessayer si le verrou est pris : la file des
-conversations manuelles ne prend pas en charge les événements de forge et
-il n’y a pas de garantie « exactement une fois » après un crash.
-Le cœur n’expose aucun endpoint HTTP. Pour GitHub et GitLab, y compris les
-instances auto-hébergées, voir le [relais HTTP optionnel](relay/README.md).
+- La première observation d'une nouvelle règle examine la minute UTC
+  courante, sans rattrapage rétroactif. Ensuite `scheduler.json` conserve le
+  curseur et l'échéance en attente par règle. Après arrêt de l'hôte, le
+  planning rattrape seulement la dernière échéance manquée dans les sept
+  derniers jours (pas une rafale de tours). Un recul de l'horloge ne rejoue
+  pas les minutes déjà examinées.
+- Si le bot est occupé, l'échéance en attente est conservée et les autres
+  occurrences de cette règle coalescent. Quatre workers au plus exécutent
+  des bots distincts ; un bot ne peut jamais exécuter deux sessions à la
+  fois. Le planning identifie une échéance par son déclencheur et son
+  horodatage UTC. Une échéance déjà journalisée, même échouée ou interrompue,
+  n'est pas rejouée automatiquement. `tick` indique `finished` si la tentative
+  est journalisée ; le statut réel (`succeeded`, `skipped`, erreur…) se trouve
+  dans `bot history`. Une erreur avant admission conserve l'échéance.
+  Les publications de fichiers (état, entrée, journal et boîte de livraison)
+  sont atomiques et synchronisent le fichier puis son dossier sur Unix.
+  Utilise un système de fichiers local qui respecte fsync et les verrous ;
+  un refus de synchronisation empêche d'admettre un nouveau tour. Ce
+  mécanisme ne garantit pas les effets métier exactement une fois en cas
+  d'arrêt machine ou d'échec du moteur.
+- Ne lance pas un cron externe et le planning embarqué sur la même règle.
+  Les anciennes commandes `bot wake` pour cron externe restent valides,
+  mais ne possèdent pas l'identité d'une échéance du planning interne.
+  Les fichiers de contrôle `scheduler.json` et `automation-control.json`
+  sont gérés par Botinuum : ne les supprime pas pour forcer un réveil.
+- `serve` doit tourner sous le compte déjà connecté au moteur ; quand WSL
+  est arrêté, il ne tourne pas. Pour des bots autonomes PC éteint, utilise
+  une machine Linux toujours allumée. Le service n'est jamais installé ou
+  démarré automatiquement.
 
-**Notification de fin :** `bot wake --json` émet un seul résumé sans prompt,
-réponse ni contenu de la todo. Le [script wake-and-notify.sh](examples/wake-and-notify.sh)
-relaie les succès et les erreurs à un exécutable de ton choix sur stdin. Le
-script et le notificateur doivent rester **hors des dossiers modifiables
-par le bot**. Pas de service payant ou de destinataire par défaut.
-Enlève `--json` des arguments si tu utilises le script : il l’ajoute.
+Exemple de service systemd utilisateur (optionnel, Linux/WSL avec systemd
+actif ; adapte le chemin du binaire, du dossier et du moteur) :
+
+```ini
+[Unit]
+Description=Planning Botinuum
+
+[Service]
+Type=simple
+ExecStart=%h/.cargo/bin/botinuum bot scheduler serve --root %h/bots-botinuum
+Environment=PATH=%h/.local/bin:%h/.cargo/bin:/usr/local/bin:/usr/bin:/bin
+Restart=on-failure
+RestartSec=10
+
+[Install]
+WantedBy=default.target
+```
+
+Enregistre-le dans `~/.config/systemd/user/botinuum-scheduler.service`,
+puis, seulement après avoir testé les règles et voulu activer leurs
+réveils, utilise `systemctl --user daemon-reload` et
+`systemctl --user enable --now botinuum-scheduler`. Vérifie
+`journalctl --user -u botinuum-scheduler`. Un service utilisateur ne
+garantit pas le démarrage d'une distribution WSL arrêtée. Un compte partagé
+doit réutiliser le même HOME, PATH et éventuels CLAUDE_CONFIG_DIR/CODEX_HOME.
+Le paramètre global `--db` désigne la même base pour tous les bots du
+planning, avec leurs IDs de liste respectifs ; préfère les bases par défaut
+pour les bots protégés (work/items.sqlite).
+
+### Pause, préconditions et essai immédiat
+
+```bash
+botinuum bot automation pause --dir "$BOT" --trigger matin
+botinuum bot automation resume --dir "$BOT" --trigger matin
+botinuum bot automation pause --dir "$BOT"   # tout le bot
+botinuum bot automation resume --dir "$BOT"  # ne réactive pas les règles individuellement en pause
+botinuum bot automation run --dir "$BOT" --trigger matin --json
+botinuum bot automation run --dir "$BOT" --trigger matin --ignore-precheck --json
+```
+
+La pause s'applique aux **nouveaux réveils automatiques**, même pendant un
+tour actif ; le travail déjà admis se termine. Elle n'efface ni règle ni
+session. `bot wake --json` renvoie un statut `paused` (code non nul) sans
+lancer le moteur ; un bot occupé renvoie `busy` (code non nul). Le relais
+local conserve ces événements en file sans consommer leurs tentatives.
+Pour le planning, la pause supprime l'échéance en attente et ignore les
+minutes couvertes par la pause ; `resume` redémarre à la minute suivante.
+Un `paused: true` dans bot.json définit la pause initiale, les commandes
+pause/resume enregistrent des dérogations durables dans le fichier de
+contrôle. Utilise ces commandes, pas une édition manuelle, pour suspendre
+ou reprendre une règle. L'essai explicite `automation run` ou une relance
+d'historique ne dépend pas de la pause automatique : ils restent des actes
+du propriétaire. Seul l'essai immédiat accepte `--ignore-precheck`, et le
+journal conserve `precheck.decision = bypassed` pour cet essai seulement.
+Pour une règle événement, fournis également `--event-id` (un nouvel ID
+pour un nouvel essai), éventuellement `--event-data`.
+
+Préconditions disponibles :
+
+- `{"type":"todoOpen"}` : au moins un item ouvert pour ce bot, sans création
+  de base si elle n'existe pas.
+- `{"type":"fileExists","path":"pret"}` : un fichier ordinaire nommé pret
+  dans le dossier de travail (work/ en mode protégé). Chemin relatif sans lien.
+- `{"type":"command","command":"/usr/bin/test","args":["-f","pret"],"timeoutSeconds":5}` :
+  commande du propriétaire, sans shell implicite ni interpolation des
+  données. Code 0 = lancer, code 1 = ignorer (`skipped`), tout autre code,
+  signal, erreur de lancement ou délai = `precheck_error`.
+  Délai de 1 à 300 secondes (30 par défaut). Le rapport du pré-check
+  journalise la décision, le code, le statut et les deux sorties limitées
+  à 8 Kio chacune ; ne fais pas afficher des secrets à tes vérifications.
+  Un petit processus superviseur séparé applique le délai même si le
+  lanceur du réveil disparaît, arrête le groupe de processus Unix et
+  libère le verrou. Les descendants détachés volontairement dans un autre
+  groupe ne peuvent pas être arrêtés de manière fiable, mais ne reçoivent
+  pas le verrou du bot ; ne détache pas de processus dans ces scripts.
+  Aucun de ces checks n'appelle de modèle par lui-même.
+
+Les commandes de vérification et de livraison s'exécutent avec le profil,
+le dossier de travail et les protections du bot via le même lanceur
+(Linux/WSL ou Unix compatible). Les profils dédiés ne récupèrent pas
+l'environnement utilisateur ; les profils partagés le récupèrent. Landlock
+protège les écritures, pas les lectures ni le réseau. Confirme seulement des
+scripts et arguments de confiance ; héberge tes scripts hors des dossiers
+modifiables par le bot si leur contenu doit rester immuable.
+
+### Événements et relance avec l’entrée d’origine
+
+Botinuum avertit sur stderr quand un événement lance un bot en profil
+partagé. Ce bot utilise les outils et réglages habituels de l'utilisateur.
+Choisis un profil dédié pour les événements externes. Un script ou service
+de confiance appelle `bot wake` avec le nom configuré et un ID externe
+stable. `--event-data fichier.json` permet de transmettre un petit objet
+JSON (16 Kio maximum), séparé de la consigne et omis de `runs/` et de la
+sortie de réveil. Rejouer le même ID sur le même déclencheur renvoie
+`duplicate` après un succès ou un saut. Après un échec connu, l'appel
+événement peut être réessayé (livraison au moins une fois ; le modèle
+peut avoir déjà effectué une partie du travail malgré un échec). En cas
+de journal `running` abandonné, le
+résultat est incertain : aucun replay automatique du moteur. Les événements
+ne sont pas ajoutés à la file des conversations manuelles ; le service
+appelant doit conserver les événements refusés pour pause/occupation.
+Le cœur n’expose aucun endpoint HTTP. Pour GitHub et GitLab (y compris les
+instances auto-hébergées), voir le [relais HTTP optionnel](relay/README.md).
+
+```bash
+botinuum bot history --dir "$BOT" --json
+botinuum bot automation retry --dir "$BOT" --run-id UUID_DU_REVEIL_ECHOUE --json
+```
+
+Les nouvelles exécutions configurées conservent une copie privée séparée
+des données d'événement, de l'horodatage original et de la base todo dans
+`automation-inputs/<uuid>.json` (hors work/ si protégé). La relance explicite
+d'un échec ou d'une interruption utilise cette copie, le même fil et la
+règle actuellement configurée (pas une ancienne commande de vérification
+ou de livraison retirée depuis). Le modèle reçoit l'horodatage original UTC
+et les données originales comme données non fiables. Une nouvelle ligne
+de journal conserve `retry_of`. Un échec déjà relancé ne peut pas être
+relancé une seconde fois par le même ID : relance le nouvel échec s'il le
+faut. Les anciens journaux sans copie d'entrée ne sont pas relançables par
+ce mécanisme. Vérifie les effets éventuellement déjà produits avant toute
+relance d'une interruption : pas de garantie exactement-une-fois. Aucun
+payload ni résultat n'est purgé automatiquement ; ces fichiers privés
+ne doivent pas être versionnés ou partagés.
+
+### Fils de travail et destinations des résultats
+
+`thread` choisit le fil dans lequel le moteur s’exécute :
+`{"type":"main"}` (défaut), `{"type":"existing","name":"audit"}`
+(fil créé et non archivé), ou `{"type":"new"}` (nouveau fil auto-UUID à chaque
+exécution ; une relance reprend le fil original).
+
+`destination`, indépendante du fil d'exécution, est facultative :
+
+- `{"type":"thread","thread":"main"}` : place le résultat dans la boîte du
+  fil destinataire ; `bot chat results --dir "$BOT" --thread main --json`.
+  Aucune nouvelle session ni tour moteur n'est créé. Les résultats
+  apparaissent dans cette boîte Botinuum, pas dans le transcript natif du
+  moteur destinataire.
+- `{"type":"notification"}` : notification locale persistante.
+  `bot automation deliveries --dir "$BOT" --notifications --json` les
+  affiche ; un client ou script peut lire ce flux. Aucun service de push ou
+  destinataire externe n'est activé par défaut.
+- `{"type":"external","command":"/home/moi/bin/livrer-rapport","args":["fil-review"],"timeoutSeconds":10}` :
+  un adaptateur explicitement choisi par le propriétaire reçoit un objet JSON
+  sur stdin (run_id, bot_id, trigger, source_thread, completed_at_unix, response),
+  et confirme avec un code de sortie 0. À lui d'envoyer vers le fil externe
+  approprié. Aucune intégration Slack/Discord/Telegram implicite ; pas de
+  commande construite à partir du texte produit par le modèle, qui est une
+  donnée non fiable. Utilise run_id comme clé d'idempotence de ton adaptateur.
+
+```bash
+botinuum bot automation deliveries --dir "$BOT" --json
+botinuum bot automation retry-delivery --dir "$BOT" --run-id UUID --json
+```
+
+La livraison conserve le résultat (32 Kio maximum) et son propre état
+(`pending`, `sending`, `delivered`, `failed`) dans
+`deliveries/<uuid>.json`, avec boîte locale sous
+`deliveries/threads/<fil>/` ou `deliveries/notifications/`.
+Elle n'est exécutée qu'après le succès du modèle ; une erreur de
+livraison ne transforme pas le réveil en échec ni ne relance le modèle.
+Après interruption sur `sending`, l'effet externe est inconnu. Une
+relivraison est une décision explicite et peut répéter un effet externe ;
+elle réutilise le même run_id sans appeler le moteur. Les résultats locaux
+sont déposés de façon idempotente. Inspecte les états avant de relivrer.
+Les destinations, commandes et résultats sont privés, hors work/ en
+mode protégé. Ne mets pas de secret dans les arguments ou la réponse.
+
+L'ancien [script wake-and-notify.sh](examples/wake-and-notify.sh) reste
+disponible pour les appels externes : il relaie uniquement le résumé
+terminal du réveil (sans prompt, réponse, payload ou sorties stdout/stderr
+du pré-check). Il nécessite `jq` si un notificateur est configuré. Place
+script et notificateur hors des dossiers modifiables par le bot.
+`bot run --json` inclut toujours la réponse du chat manuel ; aucune réponse
+de modèle n'est incluse directement dans `bot wake --json` ou `runs/`.
 
 ```bash
 BOTINUUM_NOTIFY="$HOME/.local/bin/mon-notificateur" \
   sh examples/wake-and-notify.sh --dir "$BOT" --trigger matin
 ```
 
-Pour tester localement, utilise comme notificateur un exécutable qui lit le
-JSON et l’ajoute à un fichier privé. Le script ne notifie ni les réveils
-ignorés ni les doublons. Sans notificateur, le résumé est simplement écrit
-sur stdout. `bot run --json` inclut la réponse du chat pour un appel manuel ;
-elle n’est pas écrite dans `runs/`. Les réponses de `bot chat send` sont conservées séparément dans sa file privée.
+### Proposer une automatisation dans le chat
+
+Demande par exemple au bot « prépare un réveil à 9 h UTC les jours ouvrés
+pour examiner mes items ». L'outil MCP scoped `propose_automation` fabrique
+**uniquement un brouillon** dans `work/automation-proposals/` (racine en mode
+non protégé). Le modèle peut proposer la règle et présenter son UUID, mais
+ne peut ni la publier via cet outil ni l'exécuter. Ferme le chat, puis :
+
+```bash
+botinuum bot automation-proposal list --dir "$BOT"
+botinuum bot automation-proposal preview --dir "$BOT" --id UUID
+# Relis le déclencheur, le pré-check, le fil et la destination exacts.
+botinuum bot automation-proposal apply --dir "$BOT" --id UUID --expect REVISION
+# Pour rejeter au lieu d'appliquer :
+botinuum bot automation-proposal reject --dir "$BOT" --id UUID --expect REVISION
+```
+
+L'empreinte SHA-256 affichée dans `revision` lie le brouillon et le bot.json
+à cet instant. Toute modification exige un nouvel aperçu. Une proposition
+ne remplace jamais un déclencheur existant. `apply` enregistre la règle,
+sans lancer de commande ni de modèle (le planning en service pourra ensuite
+l'exécuter lors d'une échéance). La confirmation porte aussi sur les
+commandes futures incluses dans la règle. Seuls Claude/Codex ouverts par
+Botinuum disposent de ce MCP scoped ; l'ancien serveur todo autonome
+conserve ses six outils. Les bots protégés ne peuvent pas écrire bot.json
+via leurs propres commandes : c'est la garantie Landlock. Le mode non
+protégé reste coopératif et ne prive pas un processus disposant des droits
+du même utilisateur de ses capacités de modification du disque.
 
 ## Recette sur ta machine
 
-1. Réinstalle depuis la racine du dépôt avec `cargo install --path . --locked`.
+1. Réinstalle depuis la racine du dépôt avec `cargo install --path . --locked`
+   (et `cargo install --path crates/relay --locked` si tu utilises le relais).
 2. Crée un dossier Codex et un dossier Claude avec des IDs distincts. Fais
-   deux réveils par moteur comme ci-dessus, puis modifie `SOUL.md` et vérifie
+   deux réveils par moteur comme ci-dessus, puis modifie SOUL.md et vérifie
    que le deuxième journal reprend le même identifiant et que la todo est
-   écrite. Vérifie `replace` avec un dossier Codex neuf (même moteur, autre ID).
-3. Reprends les `triggers` de l’exemple en gardant ton ID et ton moteur.
-   Réveille `signal` sans fichier `pret` : attends `skipped` et aucun appel
-   au moteur. Crée le fichier avec `touch "$BOT/pret"`, puis déclenche avec un
-   **nouvel** ID. Renvoie ce nouvel ID : attends `duplicate`.
-4. Appelle `matin` avec le script de notification, puis active ton cron de
-   test. Vérifie la dernière exécution avec `bot status --json` et
-   `bot history --json`. N’active jamais un planning de test à répétition
-   avec un modèle payant sans le vouloir.
+   écrite. Vérifie replace dans un dossier Codex neuf.
+3. Reprends les triggers de l’exemple en gardant ton ID et ton moteur.
+   Réveille signal sans fichier pret : attends skipped et aucun appel
+   au moteur. Crée le fichier dans le dossier de travail (work/ si protégé),
+   puis déclenche avec un **nouvel** ID. Renvoie ce nouvel ID : attends duplicate.
+4. Demande une automatisation au bot dans son chat, ferme puis prévisualise,
+   confirme et inspecte la règle. Essaie une précondition qui échoue, puis
+   la dérogation ponctuelle (si tu souhaites consommer un tour modèle).
+5. Pour tester le planning sans appels accidentels, utilise un bot de test
+   avec un pré-check qui retourne 1 et un cron `* * * * *`. Lance une passe,
+   vérifie son échéance et skipped, puis mets la règle en pause. Quand tu
+   le souhaites, teste un tour réel et sa destination, puis réactive un
+   horaire normal. N'active jamais un planning de test à répétition sur un
+   modèle payant sans le vouloir.
 
 ## Rétention par bot
 
@@ -755,8 +989,13 @@ La CI actuelle installe les versions natives épinglées Claude Code
 la suite Rust avec Landlock exigé, puis lance des fournisseurs simulés
 sur loopback uniquement : création guidée sans outils, reprise
 native/réveil avec modèle/effort actualisés, compétences et MCP propres au
-bot, autorisation explicite des outils MCP, et aller-retour sur un bot
+bot, autorisation explicite des outils MCP, proposition d'automatisation
+dans le chat avec confirmation propriétaire, réveil par planning réel,
+pré-check et livraison dans un fil distinct, et aller-retour sur un bot
 protégé entre Claude et Codex avec les identifiants de session conservés.
+Les tests Rust couvrent également la pause pendant un tour, la concurrence
+du planning et la reprise après interruption, les délais de commande,
+l'entrée originale lors d'une relance, et la relivraison indépendante.
 Les scripts Python sous `tests/` servent uniquement à piloter ces essais
 de CLI natives ; aucun runtime Python n'est requis pour Botinuum.
 

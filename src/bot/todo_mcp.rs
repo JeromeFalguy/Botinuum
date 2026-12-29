@@ -15,7 +15,12 @@ const TOOLS: [&str; 6] = ["add", "list", "show", "note", "done", "reopen"];
 const MAX_FRAME: u64 = 512 * 1024;
 const PROTOCOLS: [&str; 4] = ["2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05"];
 
-pub(super) fn claude_config(db: &Path, bot: &str, mut config: Value) -> Result<NamedTempFile> {
+pub(super) fn claude_config(
+    dir: &Path,
+    db: &Path,
+    bot: &str,
+    mut config: Value,
+) -> Result<NamedTempFile> {
     let servers = config
         .get_mut("mcpServers")
         .and_then(Value::as_object_mut)
@@ -23,7 +28,7 @@ pub(super) fn claude_config(db: &Path, bot: &str, mut config: Value) -> Result<N
     if servers.contains_key(SERVER) {
         return Err("Le serveur MCP botinuum_todo est réservé au lanceur.".into());
     }
-    let (command, args) = server_command(db, bot)?;
+    let (command, args) = server_command(dir, db, bot)?;
     servers.insert(
         SERVER.into(),
         json!({
@@ -36,7 +41,7 @@ pub(super) fn claude_config(db: &Path, bot: &str, mut config: Value) -> Result<N
     Ok(f)
 }
 
-pub(super) fn server_command(db: &Path, bot: &str) -> Result<(String, Vec<String>)> {
+pub(super) fn server_command(dir: &Path, db: &Path, bot: &str) -> Result<(String, Vec<String>)> {
     let executable = std::env::current_exe()?
         .into_os_string()
         .into_string()
@@ -52,12 +57,19 @@ pub(super) fn server_command(db: &Path, bot: &str) -> Result<(String, Vec<String
             "--bot".into(),
             bot.into(),
             "todo-mcp".into(),
+            "--dir".into(),
+            dir.to_str()
+                .ok_or("Le dossier du bot doit être en UTF-8.")?
+                .into(),
         ],
     ))
 }
 
 pub(super) fn permissions() -> String {
-    TOOLS.map(|tool| format!("mcp__{SERVER}__{tool}")).join(",")
+    format!(
+        "{},mcp__{SERVER}__propose_automation",
+        TOOLS.map(|tool| format!("mcp__{SERVER}__{tool}")).join(",")
+    )
 }
 
 fn tool(name: &str, description: &str, properties: Value, required: &[&str]) -> Value {
@@ -66,27 +78,68 @@ fn tool(name: &str, description: &str, properties: Value, required: &[&str]) -> 
     }})
 }
 
-fn tools() -> Value {
+fn tools(proposals: bool) -> Value {
     let id = json!({"id":{"type":"integer","minimum":1}});
-    json!({"tools":[
-        tool("add","Crée un item dans la todo du bot, sans doublon si la clé existe.",json!({
-            "key":{"type":"string","maxLength":300},"title":{"type":"string","maxLength":240},
-            "url":{"type":"string","maxLength":2048},"priority":{"type":"integer"}
-        }),&["key","title"]),
-        tool("list","Liste jusqu’à 100 items du bot pour l’état demandé.",json!({
-            "state":{"type":"string","enum":["todo","done","all"]}
-        }),&[]),
-        tool("show","Lit un item de ce bot.",id.clone(),&["id"]),
-        tool("note","Ajoute ou remplace la note d’un item ouvert. Fournis le texte, pas un chemin.",json!({
-            "id":{"type":"integer","minimum":1},"text":{"type":"string","maxLength":65536}
-        }),&["id","text"]),
-        tool("done","Marque un item du bot comme terminé.",id.clone(),&["id"]),
-        tool("reopen","Remet un item du bot dans la liste ouverte.",id,&["id"])
-    ]})
+    let mut tools = vec![
+        tool(
+            "add",
+            "Crée un item dans la todo du bot, sans doublon si la clé existe.",
+            json!({
+                "key":{"type":"string","maxLength":300},"title":{"type":"string","maxLength":240},
+                "url":{"type":"string","maxLength":2048},"priority":{"type":"integer"}
+            }),
+            &["key", "title"],
+        ),
+        tool(
+            "list",
+            "Liste jusqu’à 100 items du bot pour l’état demandé.",
+            json!({
+                "state":{"type":"string","enum":["todo","done","all"]}
+            }),
+            &[],
+        ),
+        tool("show", "Lit un item de ce bot.", id.clone(), &["id"]),
+        tool(
+            "note",
+            "Ajoute ou remplace la note d’un item ouvert. Fournis le texte, pas un chemin.",
+            json!({
+                "id":{"type":"integer","minimum":1},"text":{"type":"string","maxLength":65536}
+            }),
+            &["id", "text"],
+        ),
+        tool(
+            "done",
+            "Marque un item du bot comme terminé.",
+            id.clone(),
+            &["id"],
+        ),
+        tool(
+            "reopen",
+            "Remet un item du bot dans la liste ouverte.",
+            id,
+            &["id"],
+        ),
+    ];
+    if proposals {
+        tools.push(tool(
+            "propose_automation",
+            "Propose un nouveau déclencheur à faire confirmer par le propriétaire. Aucun enregistrement de règle ni lancement. Présente la proposition/UUID à l'utilisateur.",
+            super::automation_proposals::schema(),
+            &["name","trigger"],
+        ));
+    }
+    json!({"tools":tools})
 }
 
-fn call(db_path: &Path, bot: &str, params: &Value) -> Result<Value> {
+fn call(db_path: &Path, bot: &str, dir: Option<&Path>, params: &Value) -> Result<Value> {
     let name = params["name"].as_str().ok_or("Nom d’outil manquant.")?;
+    if name == "propose_automation" {
+        let dir = dir.ok_or("Cet outil nécessite une session Botinuum.")?;
+        let args = params
+            .get("arguments")
+            .ok_or("Arguments de proposition manquants.")?;
+        return super::automation_proposals::propose(dir, bot, args);
+    }
     let allowed: &[&str] = match name {
         "add" => &["key", "title", "url", "priority"],
         "list" => &["state"],
@@ -175,7 +228,7 @@ fn call(db_path: &Path, bot: &str, params: &Value) -> Result<Value> {
     })
 }
 
-pub(crate) fn serve(db: &Path, bot: &str) -> Result<()> {
+pub(crate) fn serve(db: &Path, bot: &str, dir: Option<&Path>) -> Result<()> {
     let mut input = io::stdin().lock();
     let mut out = io::stdout().lock();
     let mut frame = Vec::new();
@@ -215,9 +268,9 @@ pub(crate) fn serve(db: &Path, bot: &str) -> Result<()> {
                     json!({"protocolVersion":version,"capabilities":{"tools":{}},"serverInfo":{"name":SERVER,"version":env!("CARGO_PKG_VERSION")}})
                 }
                 Some("ping") => json!({}),
-                Some("tools/list") => tools(),
+                Some("tools/list") => tools(dir.is_some()),
                 Some("tools/call") => {
-                    let (is_error, text) = match call(db, bot, params) {
+                    let (is_error, text) = match call(db, bot, dir, params) {
                         Ok(data) => (false, data.to_string()),
                         Err(e) => (true, e.to_string()),
                     };

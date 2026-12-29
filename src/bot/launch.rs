@@ -167,6 +167,12 @@ impl Launch {
         }
     }
 
+    #[cfg(all(unix, not(test)))]
+    pub(super) fn helper_lock_fd(&self) -> Option<i32> {
+        use std::os::fd::AsRawFd;
+        self.run_lock.as_ref().map(|file| file.as_raw_fd())
+    }
+
     pub(super) fn command(&self, engine: &str) -> Command {
         let mut cmd = Command::new(engine);
         cmd.current_dir(&self.work);

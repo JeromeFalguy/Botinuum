@@ -243,9 +243,11 @@ trust_level = "trusted"
     # advertises deferred MCP functions only after the native tool_search
     # request. Require the exact namespace child before issuing the call,
     # then require the exact matching function_call_output and inspect SQLite.
-    def run_probe(server, key):
+    def run_probe(server, key, tool="add", arguments=None):
         probe.clear()
-        probe.update(server=server, key=key, stage="start")
+        if arguments is None:
+            arguments = {"key": key, "title": "Local test item"}
+        probe.update(server=server, key=key, tool=tool, arguments=arguments, stage="start")
         before = len(requests)
         subprocess.run([binary, "bot", "run", "--dir", bot, "--prompt", f"MCP_PROBE {key}"],
                        env=env, check=True, timeout=30)
@@ -274,7 +276,34 @@ trust_level = "trusted"
     allowed_items = json.loads(subprocess.check_output(
         [binary, "--db", workspace / "inventory.sqlite", "--bot", "inventory", "list", "--json"], env=env))
     assert {item["item_key"] for item in allowed_items} == {"explicitly-allowed"}, allowed_items
+    # The actual scoped MCP proposal tool creates only an untrusted draft.
+    # Approval belongs to the owner CLI and is bound to the exact preview.
+    config_before = config_path.read_bytes()
+    proposal = run_probe("botinuum_todo", "propose-schedule", "propose_automation", {
+        "name": "morning",
+        "trigger": {
+            "type": "schedule",
+            "prompt": "Prepare the priority review.",
+            "schedule": {"cron": "0 9 * * 1-5", "timezone": "UTC"},
+            "thread": {"type": "main"},
+        },
+    })
+    assert "pending_confirmation" in json.dumps(proposal), proposal
+    assert config_path.read_bytes() == config_before, "Codex proposal must not modify bot.json"
+    def owner(action, *extra):
+        return json.loads(subprocess.check_output(
+            [binary, "bot", "automation-proposal", action, "--dir", bot, *extra],
+            env=env, timeout=15))
+    pending = owner("list")
+    assert len(pending) == 1 and pending[0]["name"] == "morning", pending
+    draft_id = pending[0]["id"]
+    draft = owner("preview", "--id", draft_id)
+    assert draft["trigger"]["prompt"] == "Prepare the priority review."
+    assert draft["trigger"]["schedule"] == {"cron": "0 9 * * 1-5", "timezone": "UTC"}
+    assert owner("apply", "--id", draft_id, "--expect", draft["revision"])["status"] == "registered"
+    assert json.loads(config_path.read_text())["triggers"]["morning"] == draft["trigger"]
     assert json.loads((bot / "state.json").read_text())["session_id"] == session_ids[0]
+    print("Codex proposal: actual scoped MCP draft, exact preview and owner confirmation.")
     print("Codex natif : premier chat, réveil, chat et réveil sur la même session, contexte actualisé.")
 
 
@@ -311,20 +340,21 @@ def main():
                 call_id = f"call-{probe['key']}"
                 search_id = f"search-{probe['key']}"
                 body = requests[-1]
-                if probe["stage"] == "start" and not namespace_child(body.get("tools", []), namespace, "add"):
+                tool = probe["tool"]
+                if probe["stage"] == "start" and not namespace_child(body.get("tools", []), namespace, tool):
                     assert has_tool_search(body), "Deferred tool search not advertised"
                     item = {"type": "tool_search_call", "call_id": search_id, "execution": "client",
-                            "arguments": {"query": f"{namespace} add create item"}}
+                            "arguments": {"query": f"{namespace} {tool}" + (" create item" if tool == "add" else " propose trigger automation")}}
                     probe["stage"] = "search"
                 elif probe["stage"] in ("start", "search"):
                     if probe["stage"] == "search":
                         outputs = [i for i in body.get("input", [])
                                    if i.get("type") == "tool_search_output" and i.get("call_id") == search_id]
                         assert len(outputs) == 1, (search_id, "missing search output")
-                        assert namespace_child(outputs[0].get("tools", []), namespace, "add"), (
+                        assert namespace_child(outputs[0].get("tools", []), namespace, tool), (
                             namespace, [(t.get("type"), t.get("name")) for t in outputs[0].get("tools", [])])
                     item = {"type": "function_call", "call_id": call_id, "namespace": namespace,
-                            "name": "add", "arguments": json.dumps({"key": probe["key"], "title": "Local test item"})}
+                            "name": tool, "arguments": json.dumps(probe["arguments"])}
                     probe["stage"] = "call"
                 elif probe["stage"] == "call":
                     outputs = [i for i in body.get("input", [])

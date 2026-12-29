@@ -277,7 +277,7 @@ pub(super) fn codex_overrides(
     config: &BotConfig,
 ) -> Result<BTreeMap<String, Value>> {
     let mut result = BTreeMap::new();
-    let (command, args) = super::todo_mcp::server_command(db, &config.id)?;
+    let (command, args) = super::todo_mcp::server_command(dir, db, &config.id)?;
     result.insert("mcp_servers.botinuum_todo.command".into(), json!(command));
     result.insert("mcp_servers.botinuum_todo.args".into(), json!(args));
     result.insert("mcp_servers.botinuum_todo.enabled".into(), json!(true));
