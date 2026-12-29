@@ -25,7 +25,8 @@ import tempfile
 import termios
 import threading
 
-from mcp_smoke_fixture import add_bot_tools, assert_bot_tools
+from mcp_smoke_fixture import (add_bot_tools, assert_bot_tools, assert_codex_mcp_surface,
+                               namespace_child, has_tool_search)
 import time
 
 
@@ -148,7 +149,7 @@ def wait_for_native_turn(binary, bot, env, prompt, response, requests, ready_mar
         os.close(fd)
 
 
-def smoke(binary, provider_url, requests, root):
+def smoke(binary, provider_url, requests, root, probe):
     # Use only a fresh isolated CLI configuration and an explicit loopback model.
     root.mkdir()
     env = {"PATH": os.environ["PATH"], "HOME": str(root), "CODEX_HOME": str(root / "unused"),
@@ -216,8 +217,8 @@ trust_level = "trusted"
     state_id()
 
     assert_bot_tools([json.dumps(body, ensure_ascii=False) for body in requests], workspace)
-    assert all("mcp__inventory__" in json.dumps(body) for body in requests)
-    assert all("mcp__botinuum_todo__" in json.dumps(body) for body in requests)
+    for body in requests:
+        assert_codex_mcp_surface(body)
     assert len(set(session_ids)) == 1, session_ids
     assert len(requests) == 4, len(requests)
     bodies = [json.dumps(body, ensure_ascii=False) for body in requests]
@@ -238,32 +239,40 @@ trust_level = "trusted"
     assert (bot / "AGENTS.md").read_text() == original_agents
     assert (workspace / "AGENTS.md").read_text() == "WORK_AGENTS_ORIGINAL"
     assert ((bot / "AGENTS.override.md").stat().st_mode & 0o777) == 0o600
-    # Real tool round trips against the model double. The built-in, scoped
-    # todo tool works unattended; the custom tool must not be auto-approved.
-    subprocess.run([binary, "bot", "run", "--dir", bot, "--prompt", "MCP_BUILTIN_PROBE"],
-                   env=env, check=True, timeout=30)
-    assert len(requests) == 6, len(requests)
+    # Real tool round trips against the model double. The pinned engine
+    # advertises deferred MCP functions only after the native tool_search
+    # request. Require the exact namespace child before issuing the call,
+    # then require the exact matching function_call_output and inspect SQLite.
+    def run_probe(server, key):
+        probe.clear()
+        probe.update(server=server, key=key, stage="start")
+        before = len(requests)
+        subprocess.run([binary, "bot", "run", "--dir", bot, "--prompt", f"MCP_PROBE {key}"],
+                       env=env, check=True, timeout=30)
+        assert probe["stage"] == "done", probe
+        assert len(requests) - before in (2, 3), len(requests) - before
+        output = probe["output"]
+        probe.clear()
+        return output
+
+    builtin_output = run_probe("botinuum_todo", "smoke-codex-todo")
+    assert "approval policy is never" not in json.dumps(builtin_output)
     builtin_items = json.loads(subprocess.check_output(
         [binary, "--db", workspace / "items.sqlite", "--bot", "smoke", "list", "--json"], env=env))
     assert any(item["item_key"] == "smoke-codex-todo" for item in builtin_items), builtin_items
-    subprocess.run([binary, "bot", "run", "--dir", bot, "--prompt", "MCP_CUSTOM_PROBE"],
-                   env=env, check=True, timeout=30)
-    assert len(requests) == 8, len(requests)
+    denied_output = run_probe("inventory", "must-not-add")
+    assert "approval policy is never" in json.dumps(denied_output), denied_output
     custom_items = json.loads(subprocess.check_output(
-        [binary, "--db", workspace / "inventory.sqlite", "--bot", "inventory", "list", "--json"],
-        env=env))
+        [binary, "--db", workspace / "inventory.sqlite", "--bot", "inventory", "list", "--json"], env=env))
     assert not custom_items, "A custom MCP write occurred without approval"
-    assert "function_call_output" in json.dumps(requests[7]), "No tool result from denied custom call"
     config_path = bot / "bot.json"
     cfg = json.loads(config_path.read_text(encoding="utf-8"))
     cfg["mcpServers"]["inventory"]["allowedTools"] = ["add"]
     config_path.write_text(json.dumps(cfg), encoding="utf-8")
-    subprocess.run([binary, "bot", "run", "--dir", bot, "--prompt", "MCP_EXPLICIT_ALLOW_PROBE"],
-                   env=env, check=True, timeout=30)
-    assert len(requests) == 10, len(requests)
+    allowed_output = run_probe("inventory", "explicitly-allowed")
+    assert "approval policy is never" not in json.dumps(allowed_output)
     allowed_items = json.loads(subprocess.check_output(
-        [binary, "--db", workspace / "inventory.sqlite", "--bot", "inventory", "list", "--json"],
-        env=env))
+        [binary, "--db", workspace / "inventory.sqlite", "--bot", "inventory", "list", "--json"], env=env))
     assert {item["item_key"] for item in allowed_items} == {"explicitly-allowed"}, allowed_items
     assert json.loads((bot / "state.json").read_text())["session_id"] == session_ids[0]
     print("Codex natif : premier chat, réveil, chat et réveil sur la même session, contexte actualisé.")
@@ -274,6 +283,7 @@ def main():
     parser.add_argument("binary", type=Path)
     binary = parser.parse_args().binary.resolve()
     requests = []
+    probe = {}
 
     class Stub(http.server.BaseHTTPRequestHandler):
         def do_GET(self):
@@ -293,20 +303,43 @@ def main():
                 "phase": "final_answer",
                 "content": [{"type": "output_text", "text": f"LOCAL_TEST_{n}", "annotations": []}],
             }
-            if n in (5, 7, 9):
-                tool = "mcp__botinuum_todo__add" if n == 5 else "mcp__inventory__add"
-                assert any(t.get("name") == tool for t in requests[-1]["tools"]), tool
-                item = {
-                    "id": f"fc_{n}", "type": "function_call", "status": "completed",
-                    "call_id": f"call_{n}", "name": tool,
-                    "arguments": json.dumps({"key": {5: "smoke-codex-todo", 7: "must-not-add", 9: "explicitly-allowed"}[n],
-                                             "title": "Local test item"}),
-                }
-                initial = {**item, "arguments": ""}
-            else:
-                initial = {**item, "content": []}
+            # The pinned upstream Responses protocol uses tool_search_call
+            # and namespaced function_call, not flat mcp__server__tool names.
+            # See rust-v0.149.0 core/tests/common/responses.rs.
+            if probe:
+                namespace = f"mcp__{probe['server']}"
+                call_id = f"call-{probe['key']}"
+                search_id = f"search-{probe['key']}"
+                body = requests[-1]
+                if probe["stage"] == "start" and not namespace_child(body.get("tools", []), namespace, "add"):
+                    assert has_tool_search(body), "Deferred tool search not advertised"
+                    item = {"type": "tool_search_call", "call_id": search_id, "execution": "client",
+                            "arguments": {"query": f"{namespace} add create item"}}
+                    probe["stage"] = "search"
+                elif probe["stage"] in ("start", "search"):
+                    if probe["stage"] == "search":
+                        outputs = [i for i in body.get("input", [])
+                                   if i.get("type") == "tool_search_output" and i.get("call_id") == search_id]
+                        assert len(outputs) == 1, (search_id, "missing search output")
+                        assert namespace_child(outputs[0].get("tools", []), namespace, "add"), (
+                            namespace, [(t.get("type"), t.get("name")) for t in outputs[0].get("tools", [])])
+                    item = {"type": "function_call", "call_id": call_id, "namespace": namespace,
+                            "name": "add", "arguments": json.dumps({"key": probe["key"], "title": "Local test item"})}
+                    probe["stage"] = "call"
+                elif probe["stage"] == "call":
+                    outputs = [i for i in body.get("input", [])
+                               if i.get("type") == "function_call_output" and i.get("call_id") == call_id]
+                    assert len(outputs) == 1, (call_id, "missing function call output")
+                    probe["output"] = outputs[0]
+                    probe["stage"] = "done"
+                else:
+                    raise AssertionError(f"Unexpected probe stage {probe['stage']}")
             events = (
-                {"type": "response.output_item.added", "item": initial},
+                {"type": "response.output_item.done", "item": item},
+                {"type": "response.completed", "response": {"id": f"resp_{n}", "status": "completed",
+                    "usage": {"input_tokens": 20, "output_tokens": 5, "total_tokens": 25}}},
+            ) if item["type"] != "message" else (
+                {"type": "response.output_item.added", "item": {**item, "content": []}},
                 {"type": "response.output_item.done", "item": item},
                 {"type": "response.completed", "response": {"id": f"resp_{n}", "status": "completed",
                     "usage": {"input_tokens": 20, "output_tokens": 5, "total_tokens": 25}}},
@@ -322,7 +355,7 @@ def main():
         with http.server.ThreadingHTTPServer(("127.0.0.1", 0), Stub) as server:
             threading.Thread(target=server.serve_forever, daemon=True).start()
             try:
-                smoke(binary, f"http://127.0.0.1:{server.server_port}/v1", requests, Path(temp) / "case")
+                smoke(binary, f"http://127.0.0.1:{server.server_port}/v1", requests, Path(temp) / "case", probe)
             finally:
                 server.shutdown()
 

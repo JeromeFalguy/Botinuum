@@ -12,7 +12,7 @@ import subprocess
 import tempfile
 import threading
 
-from mcp_smoke_fixture import add_bot_tools, assert_bot_tools
+from mcp_smoke_fixture import add_bot_tools, assert_bot_tools, assert_codex_mcp_surface
 
 
 def smoke(binary, provider_url, requests, root, mode):
@@ -60,7 +60,8 @@ wire_api = "responses"
     assert ids[0] == ids[1] and len(requests) == 2, (ids, len(requests))
     first, second = [json.dumps(b, ensure_ascii=False) for b in requests]
     assert_bot_tools([first, second], bot)
-    assert all("mcp__inventory__" in body and "mcp__botinuum_todo__" in body for body in (first, second))
+    for body in requests:
+        assert_codex_mcp_surface(body)
     assert "PAPRIKA" in first and "CUMIN" in second
     assert "LUCIOLE" in second and "Réponse locale 1" in second
     assert "Ce dossier est ton espace" in first and "items.sqlite" in second
