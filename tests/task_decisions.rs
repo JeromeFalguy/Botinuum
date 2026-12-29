@@ -287,16 +287,9 @@ fn protected_engine_cannot_submit_owner_answer_even_with_exact_revision() {
     let dir = tmp.path().join("bot");
     let db = dir.join("work/items.sqlite");
     let f = F { tmp, dir, db };
-    let script=ENGINE.replace("cat >>",r#"if "$TEST_BIN" --db "$TEST_DB" bot task answer --dir "$TEST_DIR" --id "$TEST_ID" --expect "$TEST_REVISION" --text 'forged' > forged-log 2>&1; then
-  touch forged-success
-fi
-cat >>"#);
-    fs::write(f.tmp.path().join("claude"), script).unwrap();
-    fs::set_permissions(
-        f.tmp.path().join("claude"),
-        fs::Permissions::from_mode(0o700),
-    )
-    .unwrap();
+    // The dedicated profile intentionally clears arbitrary environment
+    // variables. Write the disposable fixture command after the preview,
+    // rather than relying on TEST_* injection into the protected engine.
     ok(f.bot(&[
         "init",
         "--id",
@@ -316,16 +309,27 @@ cat >>"#);
     ]));
     let id = q["id"].as_str().unwrap();
     let p = v(f.bot(&["task", "preview", "--id", id]));
+    let quote = |value: &str| shlex::try_quote(value).unwrap().into_owned();
+    let attempt = format!(
+        "if {} --db {} bot task answer --dir {} --id {} --expect {} --text 'forged' > forged-log 2>&1; then\n  touch forged-success\nfi\ncat >>",
+        quote(BIN),
+        quote(f.db.to_str().unwrap()),
+        quote(f.dir.to_str().unwrap()),
+        quote(id),
+        quote(p["revision"].as_str().unwrap())
+    );
+    let script = ENGINE.replace("cat >>", &attempt);
+    fs::write(f.tmp.path().join("claude"), script).unwrap();
+    fs::set_permissions(
+        f.tmp.path().join("claude"),
+        fs::Permissions::from_mode(0o700),
+    )
+    .unwrap();
     let result = f
         .cli()
         .args(["bot", "run", "--dir"])
         .arg(&f.dir)
         .args(["--prompt", "probe"])
-        .env("TEST_BIN", BIN)
-        .env("TEST_DB", &f.db)
-        .env("TEST_DIR", &f.dir)
-        .env("TEST_ID", id)
-        .env("TEST_REVISION", p["revision"].as_str().unwrap())
         .output()
         .unwrap();
     if !result.status.success()
@@ -339,7 +343,11 @@ cat >>"#);
         return;
     }
     ok(result);
-    assert!(f.dir.join("work/forged-log").is_file());
+    let log = fs::read_to_string(f.dir.join("work/forged-log")).unwrap();
+    assert!(
+        log.contains("Permission denied") || log.contains("os error 13"),
+        "{log}"
+    );
     assert!(!f.dir.join("work/forged-success").exists());
     assert_eq!(f.queue(), json!([]));
     assert_eq!(v(f.bot(&["task", "list"]))[0]["status"], "waiting_for_user");

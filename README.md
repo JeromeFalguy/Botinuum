@@ -1099,7 +1099,9 @@ non commités ; confie plutôt une nouvelle tâche de reprise avec son contexte.
 Botinuum journalise l’intention avant toute importation, réserve l’item source
 (visible, non modifiable pendant le transfert), importe la tâche avec un reçu
 SQLite idempotent chez le destinataire, marque la source comme transférée et
-termine par un réveil de file à UUID stable. Le nouvel item contient le contexte
+termine par un réveil de file à UUID stable. L’item importé reste explicitement
+non actionnable tant que le réveil n’est pas durablement accepté ; une coupure
+entre la file et l’activation est réconciliée avant de lancer le moteur. Le nouvel item contient le contexte
 et l’historique exporté ; le fil destinataire reste une session de ce bot. La
 source n’est pas rouverte implicitement. En cas de coupure, corrige le problème
 puis reprends le même identifiant :

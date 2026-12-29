@@ -27,6 +27,20 @@ pub struct Item {
     pub transfer: Option<TransferMarker>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub waiting: Option<WaitSummary>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub incoming: Option<IncomingTransfer>,
+}
+
+impl Item {
+    pub fn incoming_pending(&self) -> bool {
+        self.incoming.as_ref().is_some_and(|receipt| !receipt.ready)
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct IncomingTransfer {
+    pub transfer_id: String,
+    pub ready: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -75,7 +89,9 @@ const SELECT: &str =
     (SELECT task_waits.id FROM task_waits WHERE task_waits.bot=items.bot AND item_id=items.id AND closed_unix IS NULL),
     (SELECT thread FROM task_waits WHERE task_waits.bot=items.bot AND item_id=items.id AND closed_unix IS NULL),
     (SELECT kind FROM task_waits WHERE task_waits.bot=items.bot AND item_id=items.id AND closed_unix IS NULL),
-    (SELECT text FROM task_waits WHERE task_waits.bot=items.bot AND item_id=items.id AND closed_unix IS NULL) FROM items";
+    (SELECT text FROM task_waits WHERE task_waits.bot=items.bot AND item_id=items.id AND closed_unix IS NULL),
+    (SELECT transfer_id FROM item_transfer_in WHERE item_id=items.id),
+    (SELECT ready FROM item_transfer_in WHERE item_id=items.id) FROM items";
 const NOW: &str = "strftime('%Y-%m-%dT%H:%M:%S+00:00','now')";
 
 fn row(r: &Row<'_>) -> rusqlite::Result<Item> {
@@ -106,6 +122,13 @@ fn row(r: &Row<'_>) -> rusqlite::Result<Item> {
                 thread: r.get(16)?,
                 kind: r.get(17)?,
                 reason: r.get(18)?,
+            }),
+            None => None,
+        },
+        incoming: match r.get::<_, Option<String>>(19)? {
+            Some(transfer_id) => Some(IncomingTransfer {
+                transfer_id,
+                ready: r.get(20)?,
             }),
             None => None,
         },
@@ -232,7 +255,8 @@ fn open_inner(path: &Path, checked: bool) -> Result<Connection> {
         );
         CREATE TABLE IF NOT EXISTS item_transfer_in(
             transfer_id TEXT PRIMARY KEY, item_id INTEGER NOT NULL UNIQUE,
-            bot TEXT NOT NULL, imported_key TEXT NOT NULL
+            bot TEXT NOT NULL, imported_key TEXT NOT NULL,
+            ready INTEGER NOT NULL DEFAULT 0 CHECK(ready IN (0,1))
         );
         CREATE TABLE IF NOT EXISTS task_waits(
             id TEXT PRIMARY KEY NOT NULL, bot TEXT NOT NULL, item_id INTEGER NOT NULL,
@@ -306,11 +330,12 @@ pub fn add(db: &mut Connection, bot: &str, item: NewItem<'_>) -> Result<Added> {
 pub fn note<'a>(db: &Connection, bot: &str, id: i64, brief: &str) -> Result<Change<'a>> {
     let n = db.execute(
         "UPDATE items SET brief=? WHERE bot=? AND id=? AND state='todo'
-            AND NOT EXISTS(SELECT 1 FROM item_transfer_out WHERE item_id=items.id)",
+            AND NOT EXISTS(SELECT 1 FROM item_transfer_out WHERE item_id=items.id)
+            AND NOT EXISTS(SELECT 1 FROM item_transfer_in WHERE item_id=items.id AND ready=0)",
         params![brief, bot, id],
     )?;
     if n == 0 {
-        if get(db, bot, id).is_ok_and(|item| item.transfer.is_some()) {
+        if get(db, bot, id).is_ok_and(|item| item.transfer.is_some() || item.incoming_pending()) {
             return Err(
                 "Item en cours de transfert ou transféré ; consulte bot transfer list.".into(),
             );
@@ -328,6 +353,9 @@ pub fn transition<'a>(
 ) -> Result<Change<'a>> {
     let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
     let item = get(&tx, bot, id)?;
+    if item.incoming_pending() {
+        return Err("Transfert entrant non finalisé ; attends son acceptation durable.".into());
+    }
     if item.transfer.is_some() && state != item.state {
         return Err("Item en cours de transfert ou transféré ; consulte bot transfer list.".into());
     }
@@ -357,7 +385,8 @@ pub fn prune(db: &mut Connection, bot: &str, days: u32, apply: bool) -> Result<P
         [format!("-{days} days")],
         |r| r.get(0),
     )?;
-    let filter = "bot=? AND state='done' AND completed IS NOT NULL AND julianday(completed) <= ?";
+    let filter = "bot=? AND state='done' AND completed IS NOT NULL AND julianday(completed) <= ?
+        AND NOT EXISTS(SELECT 1 FROM item_transfer_in WHERE item_id=items.id AND ready=0)";
     let ids: Vec<i64> = {
         let mut q = tx.prepare(&format!("SELECT id FROM items WHERE {filter} ORDER BY id"))?;
         q.query_map(params![bot, cutoff], |r| r.get(0))?
@@ -368,7 +397,7 @@ pub fn prune(db: &mut Connection, bot: &str, days: u32, apply: bool) -> Result<P
         tx.execute("INSERT INTO item_highwater(singleton,last_deleted_id) VALUES(1,?)
            ON CONFLICT(singleton) DO UPDATE SET last_deleted_id=MAX(last_deleted_id,excluded.last_deleted_id)",
            [last_id])?;
-        tx.execute("DELETE FROM task_waits WHERE bot=?1 AND item_id IN (SELECT id FROM items WHERE bot=?1 AND state='done' AND completed IS NOT NULL AND julianday(completed) <= ?2)", params![bot, cutoff])?;
+        tx.execute("DELETE FROM task_waits WHERE bot=?1 AND item_id IN (SELECT id FROM items WHERE bot=?1 AND state='done' AND completed IS NOT NULL AND julianday(completed) <= ?2 AND NOT EXISTS(SELECT 1 FROM item_transfer_in WHERE item_id=items.id AND ready=0))", params![bot, cutoff])?;
         deleted = tx.execute(
             &format!("DELETE FROM items WHERE {filter}"),
             params![bot, cutoff],
@@ -410,7 +439,7 @@ pub fn reserve_transfer(
     }
     let mut unmarked = current.clone();
     unmarked.transfer = None;
-    if &unmarked != original || current.state != "todo" {
+    if &unmarked != original || current.state != "todo" || current.incoming_pending() {
         return Err("L’item source a changé depuis l’aperçu ; transfert refusé.".into());
     }
     if active_wait(&tx, &original.bot, original.id)?.is_some() {
@@ -434,19 +463,26 @@ pub fn import_transfer(
 ) -> Result<i64> {
     let key = format!("transfer-{transfer_id}");
     let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
-    let existing: Option<(i64, String, String)> = tx
+    let existing: Option<(i64, String, String, bool)> = tx
         .query_row(
-            "SELECT item_id,bot,imported_key FROM item_transfer_in WHERE transfer_id=?1",
+            "SELECT item_id,bot,imported_key,ready FROM item_transfer_in WHERE transfer_id=?1",
             [transfer_id],
-            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
         )
         .optional()?;
-    if let Some((id, old_bot, old_key)) = existing {
+    if let Some((id, old_bot, old_key, ready)) = existing {
         if old_bot != bot || old_key != key {
             return Err("Reçu de transfert incohérent.".into());
         }
-        // Item IDs are never reused; a deliberately purged destination item
-        // is not silently recreated after an accepted transfer.
+        // A pending receipt must still have its untouched, non-actionable
+        // item. Once ready, normal item retention may prune it, but the
+        // completed receipt remains durable and must not recreate it.
+        if !ready {
+            let item = get(&tx, bot, id)?;
+            if item.state != "todo" || !item.incoming_pending() {
+                return Err("Item entrant en attente incohérent.".into());
+            }
+        }
         return Ok(id);
     }
     let created = tx.execute(
@@ -475,6 +511,33 @@ pub fn import_transfer(
         "INSERT INTO item_transfer_in(transfer_id,item_id,bot,imported_key) VALUES(?1,?2,?3,?4)",
         params![transfer_id, id, bot, key],
     )?;
+    tx.commit()?;
+    Ok(id)
+}
+
+/// Make the destination task actionable only after its stable owner queue
+/// entry has been committed. A drainer can reconcile this transaction after
+/// a crash between those two stores, before any model sees the transfer wake.
+pub fn activate_transfer(db: &mut Connection, bot: &str, transfer_id: &str) -> Result<i64> {
+    let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    let (id, ready): (i64, bool) = tx
+        .query_row(
+            "SELECT item_id,ready FROM item_transfer_in WHERE transfer_id=?1 AND bot=?2",
+            params![transfer_id, bot],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .optional()?
+        .ok_or("Reçu de transfert entrant absent.")?;
+    if !ready {
+        let item = get(&tx, bot, id)?;
+        if item.state != "todo" || !item.incoming_pending() {
+            return Err("Item entrant en attente incohérent.".into());
+        }
+        tx.execute(
+            "UPDATE item_transfer_in SET ready=1 WHERE transfer_id=?1 AND bot=?2",
+            params![transfer_id, bot],
+        )?;
+    }
     tx.commit()?;
     Ok(id)
 }
@@ -599,7 +662,7 @@ pub fn create_wait(
     let source_session = source_session.map(|id| id.to_string());
     let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
     let item = get(&tx, bot, item_id)?;
-    if item.transfer.is_some() {
+    if item.transfer.is_some() || item.incoming_pending() {
         return Err("Item en cours de transfert ou transféré.".into());
     }
     if item.state != "todo" {

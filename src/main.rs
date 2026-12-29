@@ -326,6 +326,9 @@ fn run(cli: Cli) -> Result<()> {
                             visible(&wait.reason)
                         );
                     }
+                    if r.incoming_pending() {
+                        println!("    Transfert entrant non finalisé (non actionnable)");
+                    }
                     if let Some(transfer) = &r.transfer {
                         println!(
                             "    Transfert {} vers {} : {}",
@@ -364,6 +367,9 @@ fn run(cli: Cli) -> Result<()> {
                         visible(&wait.reason),
                         wait.id
                     );
+                }
+                if x.incoming_pending() {
+                    println!("\nTransfert entrant non finalisé (non actionnable)");
                 }
                 if let Some(transfer) = &x.transfer {
                     println!(

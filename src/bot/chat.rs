@@ -439,7 +439,8 @@ pub(super) fn drain_and_unlock(dir: &Path, run_lock: File) -> Result<()> {
         };
         // An answer may have been committed immediately before a crash in
         // the task DB transaction. Reconcile before claiming the engine turn.
-        let reconciled = super::task_decisions::reconcile_answer(dir, &pending);
+        let reconciled = super::task_decisions::reconcile_answer(dir, &pending)
+            .and_then(|_| super::task_transfer::reconcile_incoming(dir, &pending));
         let pending = chat_queue::claim(dir, pending.id)?;
         if let Err(err) = reconciled {
             chat_queue::finish(dir, pending.id, "failed", Some(&err.to_string()))?;

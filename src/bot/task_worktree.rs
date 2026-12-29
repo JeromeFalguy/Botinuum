@@ -466,7 +466,11 @@ fn prepare_inner(
     check_id(item)?;
     let db = check_db(dir, config, db)?;
     let item_row = store::get(&store::open_checked(&db)?, &config.id, item)?;
-    if item_row.state != "todo" || item_row.transfer.is_some() || item_row.waiting.is_some() {
+    if item_row.state != "todo"
+        || item_row.transfer.is_some()
+        || item_row.waiting.is_some()
+        || item_row.incoming_pending()
+    {
         return Err("Prépare un worktree pour un item ouvert.".into());
     }
     let source = source(dir, config, repo)?;
@@ -778,7 +782,11 @@ pub(super) fn promote(dir: &Path) -> Result<()> {
                     | rusqlite::OpenFlags::SQLITE_OPEN_NOFOLLOW,
             )?;
             let row = store::get(&connection, &config.id, item)?;
-            if row.state != "todo" || row.transfer.is_some() || row.waiting.is_some() {
+            if row.state != "todo"
+                || row.transfer.is_some()
+                || row.waiting.is_some()
+                || row.incoming_pending()
+            {
                 return Err("L’item n’est plus ouvert.".into());
             }
             let name = thread(item);

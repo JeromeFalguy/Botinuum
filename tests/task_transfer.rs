@@ -454,3 +454,111 @@ fn transfer_refuses_linked_destination_database_sidecar() {
     assert_eq!(fs::read_to_string(outside).unwrap(), "keep intact");
     assert_eq!(f.source(id)["state"], "todo");
 }
+
+#[test]
+fn partial_import_cannot_be_completed_pruned_or_transferred_before_source_finalizes() {
+    let f = Fixture::new();
+    let id = f.task();
+    let preview = ok(f.transfer("preview", id).output().unwrap());
+    // Real SQLite failure specifically after the destination import committed.
+    let source_db = rusqlite::Connection::open(&f.da).unwrap();
+    source_db.execute_batch("CREATE TRIGGER fail_completion BEFORE UPDATE OF state ON items WHEN NEW.state='done' BEGIN SELECT RAISE(FAIL,'fixture completion failed'); END;").unwrap();
+    err(
+        f.transfer("apply", id)
+            .args(["--expect", preview["revision"].as_str().unwrap()])
+            .output()
+            .unwrap(),
+        "fixture completion failed",
+    );
+    let target = f.destinations();
+    let target_id = target[0]["id"].as_i64().unwrap();
+    let tid = target[0]["incoming"]["transfer_id"].as_str().unwrap();
+    assert_eq!(target[0]["incoming"]["ready"], false);
+    assert_eq!(f.source(id)["transfer"]["completed"], false);
+    err(
+        f.command(&f.db)
+            .args(["--bot", "beta", "done", &target_id.to_string()])
+            .output()
+            .unwrap(),
+        "non finalisé",
+    );
+    let prune = ok(f
+        .command(&f.db)
+        .args(["--bot", "beta", "prune", "--days", "1", "--apply", "--json"])
+        .output()
+        .unwrap());
+    assert_eq!(prune["deleted"], 0);
+    assert_eq!(f.destinations()[0]["id"], target_id);
+    assert!(f.queue().as_array().unwrap().is_empty());
+    err(
+        f.command(&f.db)
+            .args(["bot", "task", "ask", "--dir"])
+            .arg(&f.b)
+            .args(["--item", &target_id.to_string(), "--text", "Don't ask yet"])
+            .output()
+            .unwrap(),
+        "transfert",
+    );
+    err(
+        f.command(&f.db)
+            .args(["bot", "transfer", "preview", "--dir"])
+            .arg(&f.b)
+            .args(["--item", &target_id.to_string(), "--to"])
+            .arg(&f.a)
+            .arg("--destination-db")
+            .arg(&f.da)
+            .output()
+            .unwrap(),
+        "ouvert et non déjà transféré",
+    );
+    source_db
+        .execute_batch("DROP TRIGGER fail_completion")
+        .unwrap();
+    let accepted = ok(f.resume(tid));
+    assert_eq!(accepted["phase"], "accepted");
+    assert_eq!(f.destinations()[0]["incoming"]["ready"], true);
+    assert_eq!(f.destinations().as_array().unwrap().len(), 1);
+    assert_eq!(f.source(id)["state"], "done");
+    assert_eq!(f.queue()[0]["status"], "succeeded");
+    ok(f.command(&f.db)
+        .args(["--bot", "beta", "done", &target_id.to_string(), "--json"])
+        .output()
+        .unwrap());
+}
+
+#[test]
+fn drainer_activates_incoming_receipt_after_queue_commit_crash() {
+    let f = Fixture::new();
+    let id = f.task();
+    let (tid, initial, path) = f.prepared(id);
+    let lock = fs::OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .open(f.b.join(".run.lock"))
+        .unwrap();
+    FileExt::lock_exclusive(&lock).unwrap();
+    let accepted = ok(f.resume(&tid.to_string()));
+    let target_id = accepted["destination_item"].as_i64().unwrap();
+    // Restore precisely the state after stable queue commit and before
+    // activation with the recipient still busy.
+    let db = rusqlite::Connection::open(&f.db).unwrap();
+    db.execute(
+        "UPDATE item_transfer_in SET ready=0 WHERE item_id=?1",
+        [target_id],
+    )
+    .unwrap();
+    fs::write(&path, serde_json::to_vec(&initial).unwrap()).unwrap();
+    assert_eq!(f.destinations()[0]["incoming"]["ready"], false);
+    drop(lock);
+    ok(f.command(&f.db)
+        .args(["bot", "chat", "drain", "--dir"])
+        .arg(&f.b)
+        .output()
+        .unwrap());
+    assert_eq!(f.destinations()[0]["incoming"]["ready"], true);
+    assert_eq!(f.queue()[0]["status"], "succeeded");
+    ok(f.resume(&tid.to_string()));
+    assert_eq!(f.queue().as_array().unwrap().len(), 1);
+    assert_eq!(f.destinations().as_array().unwrap().len(), 1);
+}
