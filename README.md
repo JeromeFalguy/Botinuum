@@ -1021,6 +1021,182 @@ cargo build --locked
 python3 tests/codex_smoke.py target/debug/botinuum
 ```
 
+### Questions, attentes externes et décisions
+
+Dans un chat Botinuum, un bot peut utiliser les outils MCP `ask_task` et
+`wait_external` avec l'identifiant d'un item de sa todo, un texte et un contexte
+de reprise facultatif. Le fil n'est pas choisi par le modèle : il est fourni au
+serveur MCP par le lanceur. Ces deux attentes restent distinctes de `todo` et
+`done` (les anciennes listes d'items restent compatibles). Une tâche en attente
+ne peut pas être terminée avant résolution. `list`/`show` et leurs équivalents MCP exposent aussi le champ facultatif `waiting` (question ou motif externe et fil), sans modifier les états historiques. Le bot peut lever **seulement**
+son attente externe avec `resolve_external` (UUID d'attente), quand l'événement
+est vérifié ; il n'existe pas d'outil MCP pour répondre au nom du propriétaire.
+
+```bash
+# Voir les attentes, et toutes les décisions de bots explicitement sélectionnés
+botinuum bot task list --dir "$BOT"
+botinuum bot decisions --dir "$BOT" --dir "$AUTRE_BOT"
+# Prévisualiser la question et sa révision exacte
+botinuum bot task preview --dir "$BOT" --id "$QUESTION_UUID"
+botinuum bot task answer --dir "$BOT" --id "$QUESTION_UUID" \
+  --expect "$REVISION" --text 'Oui, applique uniquement A.'
+botinuum bot task history --dir "$BOT" --item 3
+```
+
+La réponse est enregistrée dans la file protégée du **fil d'origine** avant de
+fermer l'attente. Si le bot est occupé, elle attend la fin du tour. Un nouvel
+appel avec le même UUID et la même réponse ne crée pas de deuxième message ;
+une réponse différente à cette question déjà soumise est refusée. Une question issue d’une session native mémorise son UUID ; si la session a été réinitialisée ou le moteur remplacé, la réponse est refusée plutôt que d’être envoyée dans un nouveau contexte. Restaure le fil d’origine ou abandonne la question via `bot task dismiss --dir "$BOT" --id "$QUESTION_UUID" --expect "$REVISION"`. La réinitialisation normale refuse un fil ayant des tâches en attente dans sa todo sélectionnée. Après un
+arrêt du lanceur, `bot chat drain --dir "$BOT"` reprend les entrées en attente,
+y compris le cas où l'inscription en file a réussi mais où la fermeture de
+l'attente n'a pas été validée. Un tour déjà réservé dont les effets sont inconnus
+n'est pas rejoué automatiquement : consulter `bot chat queue` et, si nécessaire,
+relancer explicitement via `bot chat retry` (risque d'effets déjà appliqués).
+L'historique de la tâche indique l'état de la soumission initiale, les tentatives
+supplémentaires restant visibles dans la file. Ne stocke pas de secrets dans les
+questions, le contexte ou les réponses.
+
+La boîte de décisions agrège les questions non répondues et les propositions
+d'automatisation encore à confirmer (avec fil source pour les nouvelles
+propositions). Les permissions natives restent présentées et décidées dans
+le terminal Claude/Codex : la boîte indique le fil natif actif avec statut de
+permission **inconnu**, elle ne prétend pas détecter une demande en temps réel.
+Les aperçus de changement de moteur sont sans état en mémoire et ne constituent
+pas des demandes en attente. En profil non protégé, un processus du même
+utilisateur peut modifier les données locales : le cloisonnement est coopératif.
+En profil protégé, les questions dans `work/items.sqlite` sont des données du
+bot, jamais une preuve d'approbation humaine ; les réponses autorisées dans la
+file du propriétaire restent sous Landlock hors de `work/`.
+
+### Réattribuer une tâche à un autre bot (sur le même hôte)
+
+Le propriétaire choisit le bot destinataire et son fil existant. Ce parcours
+ne donne pas à un bot le contrôle d’un autre bot : aucun outil MCP ne valide
+un transfert à la place du propriétaire. La source doit être au repos, sans
+messages pendants ni question/attente active pour cette tâche. Le destinataire
+peut être occupé (sa file durable recevra le réveil). Précise les bases si elles
+ne correspondent pas aux chemins par défaut du lanceur.
+
+```bash
+# Aperçu : inclut titre, notes, dernière note, historique des attentes,
+# réponses confirmées à ces questions et résumé explicite à relire.
+botinuum --db "$A/work/items.sqlite" bot transfer preview --dir "$A" --item 3 \
+  --to "$B" --destination-db "$B/work/items.sqlite" --thread revue \
+  --handoff-file passation.md
+# Après relecture exacte, reprend les mêmes arguments et la révision affichée.
+botinuum --db "$A/work/items.sqlite" bot transfer apply --dir "$A" --item 3 \
+  --to "$B" --destination-db "$B/work/items.sqlite" --thread revue \
+  --handoff-file passation.md --expect REVISION
+```
+
+La passation (fichier UTF-8 facultatif, 16 Kio) est humaine et relue. Les
+transcripts natifs, identifiants de session source, mémoires, secrets du
+profil et fichiers **ne sont pas copiés**. Vérifie le contenu de l’aperçu et
+retire les informations non destinées au second bot. Une tâche déjà associée
+à un worktree n’est pas automatiquement déplacée : ne perds pas des fichiers
+non commités ; confie plutôt une nouvelle tâche de reprise avec son contexte.
+
+Botinuum journalise l’intention avant toute importation, réserve l’item source
+(visible, non modifiable pendant le transfert), importe la tâche avec un reçu
+SQLite idempotent chez le destinataire, marque la source comme transférée et
+termine par un réveil de file à UUID stable. L’item importé reste explicitement
+non actionnable tant que le réveil n’est pas durablement accepté ; une coupure
+entre la file et l’activation est réconciliée avant de lancer le moteur. Le nouvel item contient le contexte
+et l’historique exporté ; le fil destinataire reste une session de ce bot. La
+source n’est pas rouverte implicitement. En cas de coupure, corrige le problème
+puis reprends le même identifiant :
+
+```bash
+botinuum bot transfer list --dir "$A"
+botinuum bot transfer resume --dir "$A" --id UUID_TRANSFERT
+botinuum bot chat queue --dir "$B" --json
+```
+
+Une reprise ne duplique pas un reçu ou un réveil déjà accepté. Si le moteur a
+été interrompu après réservation d’un message, les mêmes règles que `bot chat
+retry` s’appliquent (effets réels éventuellement inconnus, pas de réexécution
+automatique). Le dossier de contrôle `transfers/` garde l’intention et la
+passation, séparément des items et de leur purge. Les bots protégés n’y ont pas
+accès en écriture ; en profil non protégé, le même utilisateur Unix n’est pas
+une frontière de sécurité. Ce n’est pas un protocole de transfert distribué.
+
+### Worktrees de tâches de code
+Le propriétaire peut rendre des dépôts locaux disponibles à un bot en déclarant
+des **alias explicites** dans son `bot.json` (aucun dépôt n'est ouvert par défaut) :
+
+```json
+{
+  "worktreeRepositories": {
+    "backend": "/home/moi/projets/backend"
+  }
+}
+```
+
+Ajoute cette propriété à la configuration existante, avec les chemins absolus
+réels (Linux/WSL, sans liens symboliques). L'alias autorise le bot à préparer
+un clone Git **local isolé**, et à lancer un autre fil du même bot pour un item
+de ce dépôt. Aucun accès à un autre bot ou à un dépôt arbitraire.
+Sur un bot protégé, tout est sous `work/project-worktrees/` : le dépôt source
+reste hors des droits d'écriture du moteur. Git ne crée ni hardlinks ni
+alternates vers celui-ci, n'utilise pas ses hooks/templates ni la configuration
+Git globale. Aucun push/fetch réseau n'est effectué, et le remote local est
+retiré pour éviter un push accidentel. La première préparation crée un clone
+bare par alias, à partir de l'état commité du dépôt source ; les worktrees
+distincts partent du HEAD de ce clone. Les modifications non commitées dans le
+dépôt source ne sont pas importées. Le clone n'est pas resynchronisé
+automatiquement (le propriétaire peut gérer sa base et ses remotes
+explicitement). Les filtres Git locaux et les redirections de configuration
+non reconnues sont refusés lors de la préparation d'un nouveau checkout.
+
+Exemple CLI, avec un numéro d'item déjà présent dans la todo :
+
+```bash
+botinuum bot worktree prepare --dir "$BOT" --item 42 --repo backend --json
+botinuum bot worktree open --dir "$BOT" --item 42
+botinuum bot worktree list --dir "$BOT" --json
+botinuum bot worktree show --dir "$BOT" --item 42 --json
+# Reprendre le même fil via un réveil manuel ou le terminal natif :
+botinuum bot run --dir "$BOT" --thread task-wt-42 --prompt "Relis ce travail"
+botinuum bot worktree open --dir "$BOT" --item 42
+```
+
+Dans une session Botinuum, le bot peut appeler l'outil MCP
+`prepare_worktree(item, repo, prompt?)`. Il choisit l'alias et l'item : le
+lanceur retrouve le même worktree pour le même item ou crée un checkout distinct
+sur une branche `botinuum/item-42`. Un `prompt` optionnel permet de déléguer
+automatiquement le travail à un autre fil natif du même bot : la demande est
+persistée dans le workspace, puis promue sous les verrous du lanceur après le
+tour en cours (après fermeture du terminal natif s'il est ouvert). Le
+propriétaire peut aussi passer `--prompt` à `bot worktree prepare`. Une seule
+délégation initiale est acceptée par item ; les compléments utilisent
+`bot chat send --thread task-wt-42`. Les demandes après le début du drain
+attendent le prochain drain/réveil ; si le bot est en pause, la demande reste
+en attente jusqu'à reprise. `bot chat drain` récupère une demande non promue
+après un arrêt. L'UUID stable de délégation apparaît dans `worktree show --json`
+et dans `chat queue --json` après admission ; une tentative échouée ou au
+résultat incertain ne repart jamais automatiquement. `chat retry --id UUID`
+reste la relance explicite (risque d'effets déjà appliqués).
+
+L'ouverture/reprise utilise les profils, les permissions et la protection
+existants, la même todo et mémoire du bot. Pour Codex, la racine d'écriture
+supplémentaire est le clone Git local nécessaire aux index et commits, pas
+le dépôt source. La liaison entre fil et worktree est enregistrée dans les
+métadonnées protégées du fil ; un remplacement de chemin ou de dépôt n'est pas
+accepté silencieusement. Le chemin exact est visible dans `worktree show` et
+le fil possède son propre historique. Il s'agit d'une délégation **séquentielle**
+au même moteur, sans nouveau runtime ni exécution parallèle au bot occupé.
+
+Aucune suppression/force-reset de worktree n'est automatique, même après
+prune ou transfert d'une tâche. Les modifications restent consultables sur
+disque. Si une préparation échoue, elle conserve sa liaison et les éventuels
+fichiers Git pour diagnostic ; réessaie avec le même alias. Le mode
+non protégé est coopératif et le bot conserve les droits OS de son profil
+habituel. Landlock protège les écritures, pas la confidentialité des lectures.
+Les dépôts locaux doivent avoir au moins un commit et être confiés au bot
+par le propriétaire ; les filtres Git/LFS et sous-modules réseau ne sont
+pas initialisés automatiquement. Sur un ancien noyau WSL 5.15, d'éventuelles
+limitations Git liées aux renames entre dossiers restent à vérifier.
+
 ## Licence
 
 [MIT](LICENSE).

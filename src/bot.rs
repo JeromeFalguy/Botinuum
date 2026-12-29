@@ -11,6 +11,9 @@ mod engine_switch;
 mod launch;
 mod ops;
 mod scheduler;
+mod task_decisions;
+mod task_transfer;
+mod task_worktree;
 pub(crate) mod todo_mcp;
 
 use crate::{context_text, store::Result, valid_bot_name};
@@ -93,6 +96,26 @@ pub enum BotCommand {
     AutomationProposal {
         #[command(subcommand)]
         command: automation_proposals::ProposalCommand,
+    },
+    /// Réattribuer une tâche à un autre bot avec aperçu et confirmation.
+    Transfer {
+        #[command(subcommand)]
+        command: task_transfer::TransferCommand,
+    },
+    /// Gérer les questions et attentes de tâches.
+    Task {
+        #[command(subcommand)]
+        command: task_decisions::TaskCommand,
+    },
+    /// Boîte commune des décisions de bots explicitement sélectionnés.
+    Decisions {
+        #[arg(long, required = true)]
+        dir: Vec<PathBuf>,
+    },
+    /// Préparer et ouvrir les worktrees isolés des items de code.
+    Worktree {
+        #[command(subcommand)]
+        command: task_worktree::WorktreeCommand,
     },
     /// Connecter le moteur dans le profil dédié du bot (interactif).
     Login {
@@ -187,6 +210,8 @@ struct BotConfig {
     #[serde(default)]
     paused: bool,
     #[serde(default)]
+    worktree_repositories: BTreeMap<String, PathBuf>,
+    #[serde(default)]
     triggers: BTreeMap<String, ops::Trigger>,
 }
 
@@ -197,14 +222,14 @@ enum PromptMode {
     Append,
     Replace,
 }
-#[derive(Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, ValueEnum)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize, ValueEnum)]
 #[serde(rename_all = "lowercase")]
 pub enum Agent {
     #[default]
     Claude,
     Codex,
 }
-#[derive(Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, ValueEnum)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize, ValueEnum)]
 #[serde(rename_all = "lowercase")]
 pub enum Profile {
     #[default]
@@ -296,6 +321,10 @@ pub fn execute(command: BotCommand, db: Option<&Path>) -> Result<()> {
         BotCommand::Automation { command } => automation::execute(command, db),
         BotCommand::Scheduler { command } => scheduler::execute(command, db),
         BotCommand::AutomationProposal { command } => automation_proposals::execute(command, db),
+        BotCommand::Transfer { command } => task_transfer::execute(command, db),
+        BotCommand::Task { command } => task_decisions::execute(command, db),
+        BotCommand::Decisions { dir } => task_decisions::decisions(dir, db),
+        BotCommand::Worktree { command } => task_worktree::execute(command, db),
         BotCommand::Login { dir } => login(&dir),
         BotCommand::SwitchEngine {
             dir,
@@ -317,7 +346,7 @@ pub fn execute(command: BotCommand, db: Option<&Path>) -> Result<()> {
             dir,
             expect,
             thread,
-        } => reset_session(&dir, expect, &thread),
+        } => reset_session(&dir, expect, &thread, db),
         BotCommand::Chat { command } => chat::execute(command, db),
         BotCommand::Run {
             dir,
@@ -435,6 +464,7 @@ fn load_config(dir: &Path) -> Result<BotConfig> {
     )?;
     engine_switch::validate(dir, &config)?;
     bot_tools::validate(&config.mcp_servers)?;
+    task_worktree::validate(&config.worktree_repositories)?;
     Ok(config)
 }
 fn load_session(dir: &Path, config: &BotConfig) -> Result<Option<Session>> {
@@ -651,11 +681,12 @@ fn run_lock(dir: &Path) -> Result<File> {
     try_run_lock(dir)?.ok_or_else(|| "Bot indisponible : un réveil est déjà en cours.".into())
 }
 
-fn reset_session(dir: &Path, expect: Uuid, thread: &str) -> Result<()> {
+fn reset_session(dir: &Path, expect: Uuid, thread: &str, db: Option<&Path>) -> Result<()> {
     let dir = dir.canonicalize()?;
     let _queue_lock = chat_queue::lock(&dir)?;
     let _lock = run_lock(&dir)?;
     let config = load_config(&dir)?;
+    task_decisions::guard_reset(&dir, &config, db, thread)?;
     if chat_queue::list(&dir)?
         .iter()
         .any(|message| message.thread == thread)
@@ -734,7 +765,7 @@ fn preamble_text(dir: &Path, work: &Path, db: &Path, id: &str) -> Result<String>
         context_text(id, db)?,
         serde_json::to_string(&memory)?
     ) + &bot_tools::skills_text(dir)?
-        + "\nPour proposer une automatisation dans le chat, utilise l’outil MCP botinuum_todo propose_automation. Présente la proposition et son UUID à l’utilisateur, puis demande-lui de la prévisualiser et confirmer depuis la CLI propriétaire. N’applique pas toi-même une proposition ni ne modifie bot.json.\n")
+        + "\nPour proposer une automatisation dans le chat, utilise l’outil MCP botinuum_todo propose_automation. Présente la proposition et son UUID à l’utilisateur, puis demande-lui de la prévisualiser et confirmer depuis la CLI propriétaire. N’applique pas toi-même une proposition ni ne modifie bot.json.\nPour demander une décision humaine sur une tâche, utilise ask_task avec l’identifiant d’item, une question claire et le contexte de reprise. Le fil est lié au lanceur. Attends la réponse du propriétaire ; ne l’invente jamais. Pour un événement externe, utilise wait_external avec le motif ; resolve_external reprend seulement cette attente, pas une question.\n")
 }
 fn thread_preamble_text(
     dir: &Path,
@@ -745,6 +776,20 @@ fn thread_preamble_text(
 ) -> Result<String> {
     let mut text = preamble_text(dir, work, db, &config.id)?;
     text.push_str(&engine_switch::handoff_text(dir, config, state_path)?);
+    if let Ok(relative) = state_path.strip_prefix(dir.join("chats")) {
+        if let Some(name) = relative
+            .parent()
+            .and_then(Path::file_name)
+            .and_then(|n| n.to_str())
+        {
+            if let Some(worktree) = chat::workspace_for_thread(dir, config, name, db)? {
+                text.push_str(&format!("\n# Tâche de code\nCe fil appartient à l’item #{} ; son dossier courant est son worktree isolé. Travaille ici, pas dans le dépôt source.\n", worktree.item));
+            }
+        }
+    }
+    if !config.worktree_repositories.is_empty() {
+        text.push_str(&format!("\n# Worktrees de code\nDépôts autorisés : {}. Utilise l’outil MCP prepare_worktree avec item et repo (alias) pour préparer ou retrouver le clone isolé. Fournis prompt pour confier automatiquement le travail à un fil natif distinct après ce tour (une délégation initiale par item). Présente le chemin et le fil à l’utilisateur. Le propriétaire ouvre ou reprend ce fil via bot worktree open --dir … --item N.\n", serde_json::to_string(&config.worktree_repositories.keys().collect::<Vec<_>>())?));
+    }
     Ok(text)
 }
 fn preamble(
@@ -930,6 +975,7 @@ fn wake_locked(
         manual_thread.to_owned()
     };
     let state_path = chat::state_path(dir, &config, &thread, false)?;
+    let code_workspace = chat::workspace_for_thread(dir, &config, &thread, &db)?;
     let mut session = load_session_at(&state_path, &config)?;
     let resume = session.is_some();
     let started = SystemTime::now().duration_since(UNIX_EPOCH)?;
@@ -1009,6 +1055,7 @@ fn wake_locked(
                 );
             }
             let result = launch::Launch::prepare(dir, work.clone(), &config, false)
+                .and_then(|launch| launch.with_code_workspace(code_workspace))
                 .and_then(|launch| launch.hold_lock(lock))
                 .and_then(|launch| match config.agent {
                     Agent::Claude => {

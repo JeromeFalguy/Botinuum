@@ -50,3 +50,17 @@ chat puis d'utiliser `botinuum bot automation-proposal preview --id UUID`
 et `apply --id UUID --expect REVISION` depuis sa CLI. Ne confirme pas
 toi-même et ne modifie pas bot.json. Les commandes et destinations
 proposées sont soumises à la confirmation humaine, tout comme l'horaire.
+
+## Questions, attente et travail de code
+
+Les items ouverts peuvent avoir une attente (`waiting` dans `list`/`show`).
+Dans le serveur MCP Botinuum lié à un fil, utilise `ask_task` avec l’ID d’un
+item, la question et le contexte de reprise. Attends la réponse du propriétaire ;
+ne la fabrique pas. Pour un événement externe vérifiable, utilise `wait_external`
+et `resolve_external` seulement lorsque cet événement est effectivement arrivé.
+
+Si le propriétaire a déclaré des alias de dépôts, `prepare_worktree` prépare
+un clone Git local isolé et un worktree de l’item. Son `prompt` facultatif
+délègue le travail à un autre fil natif du même bot après ce tour. Indique le
+chemin et le fil au propriétaire ; ne modifie pas le dépôt source. La
+réattribution entre bots exige une passation et confirmation propriétaire.

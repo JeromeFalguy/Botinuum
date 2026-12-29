@@ -56,6 +56,8 @@ pub enum ProposalCommand {
 struct Draft {
     name: String,
     trigger: ops::Trigger,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    source_thread: Option<String>,
 }
 
 fn drafts_dir(dir: &Path, config: &BotConfig, create: bool) -> Result<Option<PathBuf>> {
@@ -207,13 +209,20 @@ pub(super) fn schema() -> Value {
 
 /// The native MCP server receives the canonical directory from the launcher,
 /// never from a tool call. It may create only a draft in the writable workdir.
-pub(super) fn propose(dir: &Path, bot: &str, args: &Value) -> Result<Value> {
+pub(super) fn propose(dir: &Path, bot: &str, thread: Option<&str>, args: &Value) -> Result<Value> {
     let dir = dir.canonicalize()?;
     let config = load_config(&dir)?;
     if config.id != bot {
         return Err("Le bot de la proposition ne correspond pas au lanceur.".into());
     }
-    let draft: Draft = serde_json::from_value(args.clone())?;
+    let mut draft: Draft = serde_json::from_value(args.clone())?;
+    if draft.source_thread.is_some() {
+        return Err("Le fil source est fixé par le lanceur.".into());
+    }
+    if let Some(thread) = thread {
+        super::chat::state_path(&dir, &config, thread, false)?;
+        draft.source_thread = Some(thread.into());
+    }
     validate_new(&dir, &config, &draft)?;
     if serde_json::to_vec_pretty(&draft)?.len() as u64 >= INSTRUCTIONS_LIMIT {
         return Err("La proposition dépasse 64 Kio.".into());
@@ -233,6 +242,7 @@ pub(super) fn propose(dir: &Path, bot: &str, args: &Value) -> Result<Value> {
         "id":id,
         "status":"pending_confirmation",
         "name":draft.name,
+        "source_thread":draft.source_thread,
         "trigger":draft.trigger,
         "message":"Présente cette proposition à l'utilisateur. Elle n'est ni enregistrée dans bot.json ni lancée. Le propriétaire doit prévisualiser puis confirmer depuis la CLI."
     }))
@@ -269,6 +279,34 @@ fn preview(dir: &Path, config: &BotConfig, id: Uuid) -> Result<Preview> {
     })
 }
 
+pub(super) fn pending(dir: &Path, config: &BotConfig) -> Result<Vec<Value>> {
+    let mut rows = Vec::new();
+    if let Some(folder) = drafts_dir(dir, config, false)? {
+        for entry in fs::read_dir(folder)? {
+            let entry = entry?;
+            let Some(id) = entry
+                .path()
+                .file_stem()
+                .and_then(|s| s.to_str())
+                .and_then(|s| Uuid::parse_str(s).ok())
+            else {
+                continue;
+            };
+            if entry.path().extension().is_none_or(|s| s != "json") {
+                continue;
+            }
+            match preview(dir, config, id) {
+                Ok(p) => {
+                    rows.push(json!({"id":id,"name":p.draft.name,"source_thread":p.draft.source_thread,"status":"pending_confirmation"}))
+                }
+                Err(_) => rows.push(json!({"id":id,"status":"invalid_or_already_registered"})),
+            }
+        }
+    }
+    rows.sort_by(|a, b| a["id"].as_str().cmp(&b["id"].as_str()));
+    Ok(rows)
+}
+
 pub(super) fn execute(command: ProposalCommand, _db: Option<&Path>) -> Result<()> {
     let dir = match &command {
         ProposalCommand::List { dir }
@@ -283,32 +321,7 @@ pub(super) fn execute(command: ProposalCommand, _db: Option<&Path>) -> Result<()
     let config = load_config(&dir)?;
     match command {
         ProposalCommand::List { .. } => {
-            let mut rows = Vec::new();
-            if let Some(folder) = drafts_dir(&dir, &config, false)? {
-                for entry in fs::read_dir(folder)? {
-                    let entry = entry?;
-                    let Some(id) = entry
-                        .path()
-                        .file_stem()
-                        .and_then(|s| s.to_str())
-                        .and_then(|s| Uuid::parse_str(s).ok())
-                    else {
-                        continue;
-                    };
-                    if entry.path().extension().is_none_or(|s| s != "json") {
-                        continue;
-                    }
-                    match preview(&dir, &config, id) {
-                        Ok(p) => rows.push(
-                            json!({"id":id,"name":p.draft.name,"status":"pending_confirmation"}),
-                        ),
-                        Err(_) => {
-                            rows.push(json!({"id":id,"status":"invalid_or_already_registered"}))
-                        }
-                    }
-                }
-            }
-            rows.sort_by(|a, b| a["id"].as_str().cmp(&b["id"].as_str()));
+            let rows = pending(&dir, &config)?;
             println!("{}", serde_json::to_string_pretty(&rows)?);
         }
         ProposalCommand::Preview { id, .. } => {
@@ -316,7 +329,7 @@ pub(super) fn execute(command: ProposalCommand, _db: Option<&Path>) -> Result<()
             println!(
                 "{}",
                 serde_json::to_string_pretty(&json!({
-                    "id":id,"status":"pending_confirmation","name":p.draft.name,"trigger":p.draft.trigger,
+                    "id":id,"status":"pending_confirmation","name":p.draft.name,"source_thread":p.draft.source_thread,"trigger":p.draft.trigger,
                     "revision":p.revision,
                     "warning":"Confirmer enregistre la règle, y compris les commandes éventuelles et leur exécution future. Ne confirme que si le déclencheur, le fil et la destination sont voulus."
                 }))?

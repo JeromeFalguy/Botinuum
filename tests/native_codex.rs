@@ -439,3 +439,120 @@ fn shared_codex_mcp_names_cannot_inherit_conflicting_policy() {
         "prompt"
     );
 }
+
+#[test]
+fn task_worktree_cwd_and_git_metadata_root_are_used_for_both_codex_modes() {
+    let case = Case::new("dedicated", false);
+    let source = case.root.path().join("source");
+    fs::create_dir(&source).unwrap();
+    let git = |args: &[&str]| {
+        success(
+            Command::new("git")
+                .arg("-C")
+                .arg(&source)
+                .args(args)
+                .output()
+                .unwrap(),
+        )
+    };
+    git(&["init", "--quiet"]);
+    fs::write(source.join("code.txt"), "code").unwrap();
+    git(&["add", "."]);
+    git(&[
+        "-c",
+        "user.name=Smoke",
+        "-c",
+        "user.email=smoke@example.invalid",
+        "commit",
+        "--quiet",
+        "-m",
+        "fixture",
+    ]);
+    let config_file = case.bot.join("bot.json");
+    let mut config: Value = serde_json::from_slice(&fs::read(&config_file).unwrap()).unwrap();
+    config["worktreeRepositories"] = json!({"code":source});
+    fs::write(&config_file, serde_json::to_vec(&config).unwrap()).unwrap();
+    success(
+        case.command()
+            .arg("--db")
+            .arg(case.work.join("items.sqlite"))
+            .args([
+                "--bot", "sample", "add", "--key", "code", "--title", "Fixture",
+            ])
+            .output()
+            .unwrap(),
+    );
+    let prepared = case
+        .command()
+        .args([
+            "bot", "worktree", "prepare", "--item", "1", "--repo", "code", "--json", "--dir",
+        ])
+        .arg(&case.bot)
+        .output()
+        .unwrap();
+    assert!(prepared.status.success(), "{prepared:?}");
+    let row: Value = serde_json::from_slice(&prepared.stdout).unwrap();
+    let worktree = PathBuf::from(row["worktree"].as_str().unwrap());
+    let common = PathBuf::from(row["git_dir"].as_str().unwrap());
+    success(
+        case.command()
+            .args(["bot", "worktree", "open", "--item", "1", "--dir"])
+            .arg(&case.bot)
+            .output()
+            .unwrap(),
+    );
+    let state: Value =
+        serde_json::from_slice(&fs::read(case.bot.join("chats/task-wt-1/state.json")).unwrap())
+            .unwrap();
+    assert_eq!(state["session_id"], ID);
+    let start: Value = serde_json::from_str(
+        fs::read_to_string(worktree.join("observed-start"))
+            .unwrap()
+            .lines()
+            .next()
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(start["params"]["cwd"], json!(worktree));
+    assert_eq!(
+        start["params"]["config"]["sandbox_workspace_write.writable_roots"],
+        json!([common])
+    );
+    let args = fs::read_to_string(worktree.join("observed-args")).unwrap();
+    assert!(args.contains(&format!(
+        "sandbox_workspace_write.writable_roots={}",
+        json!([common])
+    )));
+    let doc = fs::read_to_string(case.bot.join("AGENTS.override.md")).unwrap();
+    assert!(doc.contains("CUSTOM_AGENTS_ORIGINAL") && doc.contains("item #1"));
+    success(
+        case.command()
+            .args([
+                "bot",
+                "run",
+                "--thread",
+                "task-wt-1",
+                "--prompt",
+                "continuation",
+                "--dir",
+            ])
+            .arg(&case.bot)
+            .output()
+            .unwrap(),
+    );
+    let resume: Value = serde_json::from_str(
+        fs::read_to_string(worktree.join("observed-resume"))
+            .unwrap()
+            .lines()
+            .last()
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(resume["params"]["cwd"], json!(worktree));
+    assert_eq!(
+        resume["params"]["config"]["sandbox_workspace_write.writable_roots"],
+        json!([common])
+    );
+    assert_eq!(resume["params"]["threadId"], ID);
+    assert!(!case.bot.join("state.json").exists());
+}

@@ -92,6 +92,8 @@ enum Command {
     TodoMcp {
         #[arg(long)]
         dir: Option<PathBuf>,
+        #[arg(long, requires = "dir")]
+        thread: Option<String>,
     },
     #[command(hide = true)]
     AutomationCommandHelper,
@@ -245,7 +247,9 @@ fn run(cli: Cli) -> Result<()> {
     };
     let command = match cli.command {
         Command::Bot { .. } => unreachable!(),
-        Command::TodoMcp { dir } => return bot::todo_mcp::serve(&path, bot, dir.as_deref()),
+        Command::TodoMcp { dir, thread } => {
+            return bot::todo_mcp::serve(&path, bot, dir.as_deref(), thread.as_deref());
+        }
         Command::Context => {
             println!("{}", context_text(bot, &path)?);
             return Ok(());
@@ -310,6 +314,33 @@ fn run(cli: Cli) -> Result<()> {
                         r.priority,
                         clean(&r.title, 240)
                     );
+                    if let Some(wait) = &r.waiting {
+                        println!(
+                            "    {} [{}] : {}",
+                            if wait.kind == "question" {
+                                "Question"
+                            } else {
+                                "Attente externe"
+                            },
+                            wait.thread,
+                            visible(&wait.reason)
+                        );
+                    }
+                    if r.incoming_pending() {
+                        println!("    Transfert entrant non finalisé (non actionnable)");
+                    }
+                    if let Some(transfer) = &r.transfer {
+                        println!(
+                            "    Transfert {} vers {} : {}",
+                            transfer.transfer_id,
+                            transfer.destination,
+                            if transfer.completed {
+                                "terminé"
+                            } else {
+                                "en cours"
+                            }
+                        );
+                    }
                 }
             })
         }
@@ -324,6 +355,34 @@ fn run(cli: Cli) -> Result<()> {
                     clean(&x.url, 2048),
                     visible(&x.notes)
                 );
+                if let Some(wait) = &x.waiting {
+                    println!(
+                        "\n{} [{}] : {} (ID {})",
+                        if wait.kind == "question" {
+                            "Question"
+                        } else {
+                            "Attente externe"
+                        },
+                        wait.thread,
+                        visible(&wait.reason),
+                        wait.id
+                    );
+                }
+                if x.incoming_pending() {
+                    println!("\nTransfert entrant non finalisé (non actionnable)");
+                }
+                if let Some(transfer) = &x.transfer {
+                    println!(
+                        "\nTransfert {} vers {} : {}",
+                        transfer.transfer_id,
+                        transfer.destination,
+                        if transfer.completed {
+                            "terminé"
+                        } else {
+                            "en cours"
+                        }
+                    );
+                }
                 if !x.brief.is_empty() {
                     println!("\nNote du bot :\n{}", visible(&x.brief));
                 }

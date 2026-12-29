@@ -68,7 +68,7 @@ fn ensure_dir(dir: &Path) -> Result<PathBuf> {
         builder.mode(0o700);
     }
     match builder.create(&path) {
-        Ok(_) => {}
+        Ok(_) => super::sync_dir(dir)?,
         Err(e) if e.kind() == ErrorKind::AlreadyExists => {}
         Err(e) => return Err(e.into()),
     }
@@ -156,6 +156,7 @@ fn db_path(dir: &Path, create: bool) -> Result<Option<PathBuf>> {
             return Ok(None);
         }
         private_options().create_new(true).open(&path)?.sync_all()?;
+        super::sync_dir(&folder)?;
     }
     Ok(Some(path))
 }
@@ -216,6 +217,18 @@ fn absolute_db(db: Option<&Path>) -> Result<Option<String>> {
 }
 
 pub(super) fn enqueue(dir: &Path, thread: &str, prompt: &str, db: Option<&Path>) -> Result<Uuid> {
+    enqueue_id(dir, thread, prompt, db, Uuid::new_v4())
+}
+
+/// Publish a stable message identifier, or confirm that the identical delivery
+/// was already accepted. Caller holds the queue lock. Never replays a claim.
+pub(super) fn enqueue_id(
+    dir: &Path,
+    thread: &str,
+    prompt: &str,
+    db: Option<&Path>,
+    id: Uuid,
+) -> Result<Uuid> {
     if !valid_bot_name(thread) {
         return Err("Nom de fil invalide.".into());
     }
@@ -225,8 +238,20 @@ pub(super) fn enqueue(dir: &Path, thread: &str, prompt: &str, db: Option<&Path>)
     let db = absolute_db(db)?;
     let mut conn = open(dir, true)?.ok_or("File d'attente indisponible.")?;
     let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    let existing: Option<(String, String, Option<String>)> = tx
+        .query_row(
+            "SELECT thread,prompt,db FROM messages WHERE id=?1",
+            [id.to_string()],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+        )
+        .optional()?;
+    if let Some((old_thread, old_prompt, old_db)) = existing {
+        if old_thread != thread || old_prompt != prompt || old_db != db {
+            return Err("Identifiant de message déjà utilisé avec un contenu différent.".into());
+        }
+        return Ok(id);
+    }
     let seq = next_sequence(&tx)?;
-    let id = Uuid::new_v4();
     tx.execute(
         "INSERT INTO messages(id,seq,thread,prompt,db,status,queued_at_unix)
          VALUES(?1,?2,?3,?4,?5,'pending',?6)",
@@ -266,6 +291,17 @@ pub(super) fn list(dir: &Path) -> Result<Vec<Pending>> {
     Ok(stmt
         .query_map([], pending_row)?
         .collect::<rusqlite::Result<_>>()?)
+}
+
+pub(super) fn has_unsettled(dir: &Path) -> Result<bool> {
+    let Some(conn) = open(dir, false)? else {
+        return Ok(false);
+    };
+    Ok(conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM messages WHERE status IN ('pending','running'))",
+        [],
+        |row| row.get(0),
+    )?)
 }
 
 pub(super) fn next(dir: &Path) -> Result<Option<Pending>> {
@@ -524,6 +560,21 @@ mod tests {
             list(dir).unwrap().iter().map(|p| p.id).collect::<Vec<_>>(),
             accepted.into_inner().unwrap()
         );
+    }
+
+    #[test]
+    fn stable_submission_is_idempotent_even_after_claim() {
+        let t = tempdir().unwrap();
+        let dir = t.path();
+        let _guard = lock(dir).unwrap();
+        let id = Uuid::new_v4();
+        assert_eq!(enqueue_id(dir, "main", "answer", None, id).unwrap(), id);
+        assert_eq!(enqueue_id(dir, "main", "answer", None, id).unwrap(), id);
+        claim(dir, id).unwrap();
+        assert_eq!(enqueue_id(dir, "main", "answer", None, id).unwrap(), id);
+        assert!(enqueue_id(dir, "main", "changed", None, id).is_err());
+        assert_eq!(records(dir).unwrap().len(), 1);
+        assert!(list(dir).unwrap().is_empty());
     }
 
     #[test]

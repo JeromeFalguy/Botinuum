@@ -49,6 +49,11 @@ jobs:
       - name: Chat automation proposal, simulated Claude model only
         run: |
           "$RUNNER_TEMP/test-venv/bin/python" tests/automation_proposal_smoke.py target/debug/botinuum --protect-control
+      - name: Native Claude worktree and delegated task, simulated model only
+        run: |
+          "$RUNNER_TEMP/test-venv/bin/python" tests/task_worktree_smoke.py target/debug/botinuum --protect-control
+      - name: Reviewed task transfer across real Claude bots, simulated model only
+        run: python3 tests/task_transfer_smoke.py target/debug/botinuum --protect-control
       - name: Shared Claude MCP approval isolation, simulated model only
         run: python3 tests/claude_mcp_namespace_smoke.py target/debug/botinuum
       - name: Headless Codex, simulated model only

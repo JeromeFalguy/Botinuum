@@ -303,8 +303,73 @@ trust_level = "trusted"
     assert owner("apply", "--id", draft_id, "--expect", draft["revision"])["status"] == "registered"
     assert json.loads(config_path.read_text())["triggers"]["morning"] == draft["trigger"]
     assert json.loads((bot / "state.json").read_text())["session_id"] == session_ids[0]
+    # Real scoped task question -> owner answer -> same persistent thread.
+    todo = next(item for item in builtin_items if item["item_key"] == "smoke-codex-todo")
+    question_output = run_probe("botinuum_todo", "ask-review", "ask_task", {
+        "id": todo["id"], "text": "Choose review scope?", "context": "CODEX-QUESTION-CONTEXT"})
+    assert "Choose review scope?" in json.dumps(question_output), question_output
+    def task(action,*extra):
+        return json.loads(subprocess.check_output([binary,"bot","task",action,"--dir",bot,*extra],env=env,timeout=45))
+    waits=task("list")
+    assert len(waits)==1 and waits[0]["thread"]=="main" and waits[0]["status"]=="waiting_for_user",waits
+    question=task("preview","--id",waits[0]["id"])
+    answer=task("answer","--id",waits[0]["id"],"--expect",question["revision"],"--text","CODEX-OWNER-ANSWER")
+    assert answer["status"]=="succeeded",answer
+    resumed=json.dumps(requests[-1])
+    assert "CODEX-OWNER-ANSWER" in resumed and "CODEX-QUESTION-CONTEXT" in resumed and "MCP_PROBE ask-review" in resumed
+    assert json.loads((bot / "state.json").read_text())["session_id"]==session_ids[0]
+    assert task("list")==[]
+    print("Codex question: scoped tool call, owner answer in same persistent session.")
     print("Codex proposal: actual scoped MCP draft, exact preview and owner confirmation.")
     print("Codex natif : premier chat, réveil, chat et réveil sur la même session, contexte actualisé.")
+    # A real App Server also has to run from the linked task checkout, not the
+    # bot root. Assert the exact new conversation, repository instructions,
+    # actual todo queue and continuation; the provider remains loopback.
+    source = root / "source"
+    source.mkdir()
+    def git(*args):
+        return subprocess.check_output(["git", "-C", source, *args], env=env, timeout=15, text=True)
+    git("init", "--quiet")
+    (source / "AGENTS.md").write_text("REAL_CODEX_TASK_REPO_MARKER", encoding="utf-8")
+    (source / "fixture.txt").write_text("unchanged", encoding="utf-8")
+    git("add", ".")
+    git("-c", "user.name=Smoke", "-c", "user.email=smoke@example.invalid", "commit", "--quiet", "-m", "fixture")
+    head = git("rev-parse", "HEAD")
+    config = json.loads(config_path.read_text())
+    config["worktreeRepositories"] = {"code": str(source)}
+    config_path.write_text(json.dumps(config), encoding="utf-8")
+    task = json.loads(subprocess.check_output(
+        [binary, "--db", workspace / "items.sqlite", "--bot", "smoke", "add",
+         "--key", "real-codex-task", "--title", "Code task", "--json"], env=env, timeout=15))
+    item = str(task["id"])
+    initial = len(requests)
+    worktree = json.loads(subprocess.check_output(
+        [binary, "bot", "worktree", "prepare", "--dir", bot, "--item", item,
+         "--repo", "code", "--prompt", "CODEX_TASK_DELEGATION_SENTINEL", "--json"], env=env, timeout=60))
+    assert worktree["ready"] and worktree["delegation_id"], worktree
+    assert len(requests) == initial + 1, len(requests) - initial
+    queue = json.loads(subprocess.check_output(
+        [binary, "bot", "chat", "queue", "--dir", bot, "--json"], env=env, timeout=15))
+    delivery = [row for row in queue if row["id"] == worktree["delegation_id"]]
+    assert len(delivery) == 1 and delivery[0]["status"] == "succeeded", queue
+    thread_name = worktree["thread"]
+    state_file = bot / "chats" / thread_name / "state.json"
+    task_session = json.loads(state_file.read_text())["session_id"]
+    assert task_session != session_ids[0]
+    first = json.dumps(requests[-1], ensure_ascii=False)
+    assert "CODEX_TASK_DELEGATION_SENTINEL" in first
+    assert "REAL_CODEX_TASK_REPO_MARKER" in first
+    assert worktree["worktree"] in first, "Codex's context must identify its actual worktree"
+    subprocess.run([binary, "bot", "run", "--dir", bot, "--thread", thread_name,
+                    "--prompt", "CODEX_TASK_RESUME_SENTINEL"], env=env, check=True, timeout=45)
+    assert json.loads(state_file.read_text())["session_id"] == task_session
+    assert json.loads((bot / "state.json").read_text())["session_id"] == session_ids[0]
+    final = json.dumps(requests[-1], ensure_ascii=False)
+    assert "CODEX_TASK_DELEGATION_SENTINEL" in final and "CODEX_TASK_RESUME_SENTINEL" in final
+    assert "REAL_CODEX_TASK_REPO_MARKER" in final
+    assert worktree["worktree"] in final
+    assert git("rev-parse", "HEAD") == head and not git("status", "--short")
+    print("Code task: real protected Codex app-server delegated worktree and exact task continuation.")
 
 
 def main():
@@ -344,7 +409,7 @@ def main():
                 if probe["stage"] == "start" and not namespace_child(body.get("tools", []), namespace, tool):
                     assert has_tool_search(body), "Deferred tool search not advertised"
                     item = {"type": "tool_search_call", "call_id": search_id, "execution": "client",
-                            "arguments": {"query": f"{namespace} {tool}" + (" create item" if tool == "add" else " propose trigger automation")}}
+                            "arguments": {"query": f"{namespace} {tool}" + (" create item" if tool == "add" else " ask task question owner" if tool == "ask_task" else " propose trigger automation")}}
                     probe["stage"] = "search"
                 elif probe["stage"] in ("start", "search"):
                     if probe["stage"] == "search":
