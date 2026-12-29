@@ -41,8 +41,16 @@ jobs:
           echo "$RUNNER_TEMP/engines/node_modules/.bin" >> "$GITHUB_PATH"
           python3 -m venv "$RUNNER_TEMP/test-venv"
           "$RUNNER_TEMP/test-venv/bin/pip" install pexpect==4.9.0
+      - name: Guided creation, simulated Claude model only
+        run: python3 tests/guided_create_smoke.py target/debug/botinuum
       - name: Native Claude, simulated model only
         run: |
           "$RUNNER_TEMP/test-venv/bin/python" tests/claude_interactive_smoke.py target/debug/botinuum --claude "$(command -v claude)" --profile dedicated --protect-control
+      - name: Shared Claude MCP approval isolation, simulated model only
+        run: python3 tests/claude_mcp_namespace_smoke.py target/debug/botinuum
+      - name: Headless Codex, simulated model only
+        run: python3 tests/codex_smoke.py target/debug/botinuum
       - name: Native Codex, simulated model only
         run: python3 tests/codex_interactive_smoke.py target/debug/botinuum
+      - name: Protected Claude/Codex round trip, simulated models only
+        run: python3 tests/engine_switch_smoke.py target/debug/botinuum

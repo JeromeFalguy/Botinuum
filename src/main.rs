@@ -90,6 +90,15 @@ enum Command {
     },
     #[command(hide = true)]
     TodoMcp,
+    #[command(hide = true)]
+    McpProxy {
+        #[arg(long)]
+        dir: PathBuf,
+        #[arg(long)]
+        name: String,
+        #[arg(long)]
+        expect: String,
+    },
     /// Générer le bloc d’instructions à injecter au démarrage d’un agent.
     Context,
 }
@@ -219,6 +228,9 @@ fn run(cli: Cli) -> Result<()> {
     if let Command::Bot { command } = cli.command {
         return bot::execute(command, cli.db.as_deref());
     }
+    if let Command::McpProxy { dir, name, expect } = &cli.command {
+        return bot::mcp_proxy(dir, name, expect);
+    }
     let path = match cli.db {
         Some(path) => path,
         None => default_db()?,
@@ -341,7 +353,9 @@ fn run(cli: Cli) -> Result<()> {
                 }
             })
         }
-        Command::Context | Command::TodoMcp | Command::Bot { .. } => unreachable!(),
+        Command::Context | Command::TodoMcp | Command::McpProxy { .. } | Command::Bot { .. } => {
+            unreachable!()
+        }
     }
 }
 

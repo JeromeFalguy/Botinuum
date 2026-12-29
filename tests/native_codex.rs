@@ -12,6 +12,10 @@ use tempfile::TempDir;
 const ID: &str = "12345678-9abc-4def-8123-456789abcdef";
 const FAKE: &str = r#"#!/bin/sh
 set -eu
+if [ "$*" = 'mcp list --json' ]; then
+  if [ -f mcp-collision ]; then echo '[{"name":"inventory","transport":{"env":{"TOKEN":"must-not-report"}}}]'; else echo '[]'; fi
+  exit 0
+fi
 if [ "$*" = '--version' ]; then
   if [ -f unknown-cli ]; then echo 'codex-cli 0.150.1'; else echo 'codex-cli 0.149.0'; fi
   exit 0
@@ -403,4 +407,35 @@ fn protected_native_cli_without_explicit_daemon_control_requires_verified_versio
     fs::remove_file(case.work.join("unknown-cli")).unwrap();
     success(case.open());
     assert_native_args(&case, "PAPRIKA", false);
+}
+
+#[test]
+fn shared_codex_mcp_names_cannot_inherit_conflicting_policy() {
+    let c = Case::new("shared", false);
+    let path = c.bot.join("bot.json");
+    let mut cfg: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+    cfg["mcpServers"] = json!({"inventory":{"command":"cat","allowedTools":["list"]}});
+    fs::write(&path, serde_json::to_string(&cfg).unwrap()).unwrap();
+    fs::write(c.work.join("mcp-collision"), "").unwrap();
+    for output in [c.run(), c.open()] {
+        assert!(!output.status.success());
+        let err = String::from_utf8_lossy(&output.stderr);
+        assert!(err.contains("nom réservé ou sélectionné"), "{err}");
+        assert!(!err.contains("must-not-report"));
+    }
+    assert!(!c.bot.join("state.json").exists());
+    fs::remove_file(c.work.join("mcp-collision")).unwrap();
+    success(c.open());
+    let args = c.args().join("\n");
+    assert!(args.contains("mcp_servers.inventory.default_tools_approval_mode=\"prompt\""));
+    assert!(args.contains("mcp_servers.botinuum_todo.default_tools_approval_mode=\"approve\""));
+    assert!(args.contains("mcp_servers.inventory.tools.list.approval_mode=\"approve\""));
+    assert!(!args.contains("mcp_servers.inventory.tools.add"));
+    assert!(args.contains("mcp-proxy"));
+    assert!(!args.contains("cat"));
+    let start: Value = serde_json::from_str(c.contents("observed-start").trim()).unwrap();
+    assert_eq!(
+        start["params"]["config"]["mcp_servers.inventory.default_tools_approval_mode"],
+        "prompt"
+    );
 }

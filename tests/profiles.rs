@@ -188,6 +188,7 @@ set -eu
 test "$CODEX_HOME" = "$HOME/.codex"
 test -z "${OPENAI_API_KEY:-}"
 if [ "$*" = login ]; then touch "$CODEX_HOME/login-observed"; exit; fi
+if [ "$*" = 'mcp list --json' ]; then echo '[]'; exit 0; fi
 test "$*" = app-server
 test -f "$CODEX_HOME/login-observed"
 printf '%s' "$CODEX_HOME" > observed

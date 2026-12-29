@@ -107,6 +107,28 @@ impl Launch {
                     }
                     writable.push(child_dir(&config_dir, name)?);
                 }
+            } else if config.agent == Agent::Codex && home.is_some() && !for_login {
+                // A switched bot can now have both engines' profiles under the
+                // same HOME. Do not grant the current model write access to
+                // inactive Claude credentials/configuration or transcripts.
+                // Keep Codex's own home and the configured XDG runtime dirs.
+                use std::os::unix::fs::DirBuilderExt;
+                let mut builder = fs::DirBuilder::new();
+                builder.mode(0o700);
+                let ensure = |parent: &Path, name: &str| -> Result<PathBuf> {
+                    match builder.create(parent.join(name)) {
+                        Ok(()) => {}
+                        Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {}
+                        Err(error) => return Err(error.into()),
+                    }
+                    child_dir(parent, name)
+                };
+                writable.push(child_dir(&profile, default)?);
+                writable.push(ensure(&profile, ".config")?);
+                writable.push(ensure(&profile, ".cache")?);
+                let local = ensure(&profile, ".local")?;
+                writable.push(ensure(&local, "share")?);
+                writable.push(ensure(&local, "state")?);
             } else {
                 writable.push(profile);
             }

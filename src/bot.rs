@@ -1,7 +1,10 @@
+mod bot_tools;
 mod chat;
 mod chat_queue;
 mod claude_interactive;
 mod codex;
+mod configuration;
+mod engine_switch;
 mod launch;
 mod ops;
 pub(crate) mod todo_mcp;
@@ -47,6 +50,29 @@ pub enum BotCommand {
         /// Désactiver explicitement la protection par défaut du profil dédié.
         #[arg(long)]
         no_protect_control: bool,
+    },
+    /// Préparer une mission, puis créer le bot après confirmation du brouillon.
+    Create(configuration::Create),
+    /// Afficher ou modifier le modèle et l’effort au prochain lancement.
+    Configure(configuration::Configure),
+    /// Prévisualiser ou confirmer un changement de moteur avec reprise de contexte.
+    SwitchEngine {
+        #[arg(long, default_value = ".")]
+        dir: PathBuf,
+        #[arg(long, value_enum)]
+        to: Agent,
+        /// Résumés validés des fils (objet JSON : nom du fil → texte).
+        #[arg(long)]
+        handoff_file: Option<PathBuf>,
+        /// Appliquer explicitement le changement (aperçu par défaut).
+        #[arg(long, requires = "expect")]
+        apply: bool,
+        /// Moteur source attendu affiché dans l’aperçu.
+        #[arg(long, value_enum, requires = "apply")]
+        expect: Option<Agent>,
+        /// Révision exacte de l’aperçu validé (empreinte SHA-256).
+        #[arg(long, requires = "apply")]
+        expect_revision: Option<String>,
     },
     /// Connecter le moteur dans le profil dédié du bot (interactif).
     Login {
@@ -132,6 +158,12 @@ struct BotConfig {
     #[serde(default)]
     protect_control: bool,
     codex_network_access: Option<bool>,
+    model: Option<String>,
+    reasoning_effort: Option<String>,
+    #[serde(default)]
+    engine_switch: Option<engine_switch::EngineSwitch>,
+    #[serde(default)]
+    mcp_servers: BTreeMap<String, bot_tools::McpServer>,
     #[serde(default)]
     triggers: BTreeMap<String, ops::Trigger>,
 }
@@ -175,6 +207,8 @@ struct Session {
 #[derive(Serialize, Deserialize)]
 struct Run {
     id: Uuid,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    agent: Option<Agent>,
     trigger: String,
     #[serde(default = "chat::main_thread")]
     thread: String,
@@ -199,6 +233,10 @@ struct ClaudeResult {
     result: String,
 }
 
+pub(crate) fn mcp_proxy(dir: &Path, name: &str, expect: &str) -> Result<()> {
+    bot_tools::proxy(dir, name, expect)
+}
+
 pub fn execute(command: BotCommand, db: Option<&Path>) -> Result<()> {
     match command {
         BotCommand::Init {
@@ -215,7 +253,25 @@ pub fn execute(command: BotCommand, db: Option<&Path>) -> Result<()> {
             profile,
             protect_control || (profile == Profile::Dedicated && !no_protect_control),
         ),
+        BotCommand::Create(args) => configuration::create(args),
+        BotCommand::Configure(args) => configuration::configure(args),
         BotCommand::Login { dir } => login(&dir),
+        BotCommand::SwitchEngine {
+            dir,
+            to,
+            handoff_file,
+            apply,
+            expect,
+            expect_revision,
+        } => engine_switch::switch(
+            &dir,
+            db,
+            to,
+            handoff_file.as_deref(),
+            apply,
+            expect,
+            expect_revision.as_deref(),
+        ),
         BotCommand::ResetSession {
             dir,
             expect,
@@ -278,9 +334,9 @@ pub fn execute(command: BotCommand, db: Option<&Path>) -> Result<()> {
             limit,
             json,
         } => {
-            load_config(&dir)?;
+            let config = load_config(&dir)?;
             if let Some(name) = &thread {
-                chat::state_path(&dir, name, true)?;
+                chat::state_path(&dir, &config, name, true)?;
             }
             let runs: Vec<_> = ops::history(&dir)?
                 .into_iter()
@@ -327,10 +383,20 @@ fn load_config(dir: &Path) -> Result<BotConfig> {
     if config.codex_network_access.is_some() && config.agent != Agent::Codex {
         return Err("codexNetworkAccess est réservé aux bots Codex.".into());
     }
+    configuration::validate_model(
+        config.agent,
+        config.model.as_deref(),
+        config.reasoning_effort.as_deref(),
+    )?;
+    engine_switch::validate(dir, &config)?;
+    bot_tools::validate(&config.mcp_servers)?;
     Ok(config)
 }
 fn load_session(dir: &Path, config: &BotConfig) -> Result<Option<Session>> {
-    load_session_at(&dir.join("state.json"), config)
+    load_session_at(
+        &engine_switch::active_path(&dir.join("state.json"), config),
+        config,
+    )
 }
 fn load_session_at(path: &Path, config: &BotConfig) -> Result<Option<Session>> {
     let session: Session = match fs::symlink_metadata(path) {
@@ -383,6 +449,16 @@ fn unix_time() -> Result<u64> {
     Ok(SystemTime::now().duration_since(UNIX_EPOCH)?.as_secs())
 }
 fn init(dir: &Path, id: &str, agent: Agent, profile: Profile, protect_control: bool) -> Result<()> {
+    init_with_soul(dir, id, agent, profile, protect_control, SOUL)
+}
+fn init_with_soul(
+    dir: &Path,
+    id: &str,
+    agent: Agent,
+    profile: Profile,
+    protect_control: bool,
+    soul: &str,
+) -> Result<()> {
     if !valid_bot_name(id) {
         return Err("ID de bot invalide.".into());
     }
@@ -420,7 +496,7 @@ fn init(dir: &Path, id: &str, agent: Agent, profile: Profile, protect_control: b
         &dir.join("bot.json"),
         &serde_json::json!({"id": id, "agent": agent, "systemPromptMode": "append", "profile": profile, "protectControl": protect_control, "triggers": {}}),
     )?;
-    for (name, content) in [("AGENTS.md", COMMON), ("SOUL.md", SOUL)] {
+    for (name, content) in [("AGENTS.md", COMMON), ("SOUL.md", soul)] {
         fs::write(dir.join(name), content)?;
     }
     fs::write(work.join("MEMORY.md"), MEMORY)?;
@@ -442,11 +518,11 @@ fn init(dir: &Path, id: &str, agent: Agent, profile: Profile, protect_control: b
 }
 fn login(dir: &Path) -> Result<()> {
     let dir = dir.canonicalize()?;
+    let lock = run_lock(&dir)?;
     let config = load_config(&dir)?;
     if config.profile != Profile::Dedicated {
         return Err("Le profil partagé réutilise la connexion habituelle du moteur.".into());
     }
-    let lock = run_lock(&dir)?;
     let result = login_locked(&dir, &config, &lock);
     chat::drain_and_unlock(&dir, lock)?;
     result
@@ -517,7 +593,7 @@ fn reset_session(dir: &Path, expect: Uuid, thread: &str) -> Result<()> {
                 .into(),
         );
     }
-    let state_path = chat::state_path(&dir, thread, true)?;
+    let state_path = chat::state_path(&dir, &config, thread, true)?;
     let session =
         load_session_at(&state_path, &config)?.ok_or("Le fil n’a pas de session active.")?;
     if expect != session.session_id {
@@ -585,9 +661,27 @@ fn preamble_text(dir: &Path, work: &Path, db: &Path, id: &str) -> Result<String>
         soul.trim(),
         context_text(id, db)?,
         serde_json::to_string(&memory)?
-    ))
+    ) + &bot_tools::skills_text(dir)?)
 }
-fn preamble(dir: &Path, work: &Path, db: &Path, id: &str, mode: PromptMode) -> Result<TempPath> {
+fn thread_preamble_text(
+    dir: &Path,
+    work: &Path,
+    db: &Path,
+    config: &BotConfig,
+    state_path: &Path,
+) -> Result<String> {
+    let mut text = preamble_text(dir, work, db, &config.id)?;
+    text.push_str(&engine_switch::handoff_text(dir, config, state_path)?);
+    Ok(text)
+}
+fn preamble(
+    dir: &Path,
+    work: &Path,
+    db: &Path,
+    config: &BotConfig,
+    state_path: &Path,
+) -> Result<TempPath> {
+    let mode = config.system_prompt_mode;
     let mut f = NamedTempFile::new()?;
     if mode == PromptMode::Replace {
         writeln!(f, "{COMMON}")?;
@@ -596,7 +690,7 @@ fn preamble(dir: &Path, work: &Path, db: &Path, id: &str, mode: PromptMode) -> R
         f,
         "Pour consulter, ajouter, annoter ou terminer les items avec Claude Code, utilise en priorité les outils MCP du serveur botinuum_todo. N’utilise pas Bash pour la todo si ces outils sont indisponibles : signale le blocage."
     )?;
-    f.write_all(preamble_text(dir, work, db, id)?.as_bytes())?;
+    f.write_all(thread_preamble_text(dir, work, db, config, state_path)?.as_bytes())?;
     f.flush()?;
     Ok(f.into_temp_path())
 }
@@ -607,7 +701,17 @@ fn work_and_db(dir: &Path, config: &BotConfig, db: Option<&Path>) -> Result<(Pat
     } else {
         dir.to_owned()
     };
+    let anchored = config.engine_switch.as_ref().map(|s| &s.todo_db);
     let db = match db {
+        Some(path)
+            if anchored.is_some_and(|p| std::path::absolute(path).is_ok_and(|v| v != *p)) =>
+        {
+            return Err(
+                "La todo du bot est ancrée depuis son changement de moteur ; utilise la même base."
+                    .into(),
+            );
+        }
+        None if anchored.is_some() => anchored.unwrap().to_owned(),
         Some(path) => std::path::absolute(path)?,
         None if config.protect_control || config.agent == Agent::Codex => work.join("items.sqlite"),
         None => crate::default_db()?,
@@ -644,7 +748,7 @@ fn wake_locked(
     lock: &File,
 ) -> Result<Option<String>> {
     let config = load_config(dir)?;
-    let state_path = chat::state_path(dir, thread, false)?;
+    let state_path = chat::state_path(dir, &config, thread, false)?;
     let (work, db) = work_and_db(dir, &config, db)?;
     let (trigger, name, event_id, message, check, event_data) = match &wake {
         Wake::Manual(prompt) => ("manual", None, None, prompt, None, None),
@@ -724,6 +828,7 @@ fn wake_locked(
     let started = SystemTime::now().duration_since(UNIX_EPOCH)?;
     let mut run = Run {
         id: Uuid::new_v4(),
+        agent: Some(config.agent),
         trigger: trigger.into(),
         thread: thread.to_owned(),
         trigger_name: name,
@@ -855,7 +960,7 @@ fn run_claude(
         db,
         config,
         session.session_id,
-        resume,
+        state_path,
     )?;
     // Reserve identity before starting the process. A failure never silently forks the conversation.
     if !resume {

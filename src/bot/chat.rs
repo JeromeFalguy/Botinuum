@@ -146,7 +146,7 @@ fn metadata(dir: &Path, name: &str) -> Result<Option<Metadata>> {
     Ok(Some(meta))
 }
 
-pub(super) fn state_path(dir: &Path, name: &str, allow_archived: bool) -> Result<PathBuf> {
+pub(super) fn base_state_path(dir: &Path, name: &str, allow_archived: bool) -> Result<PathBuf> {
     let meta = metadata(dir, name)?;
     if meta.as_ref().is_some_and(|m| m.archived) && !allow_archived {
         return Err(format!("Fil {name} archivé ; utilise bot chat reopen.").into());
@@ -158,6 +158,18 @@ pub(super) fn state_path(dir: &Path, name: &str, allow_archived: bool) -> Result
         return Err(format!("Fil inconnu : {name}. Utilise bot chat new.").into());
     }
     Ok(dir.join("chats").join(name).join("state.json"))
+}
+
+pub(super) fn state_path(
+    dir: &Path,
+    config: &BotConfig,
+    name: &str,
+    allow_archived: bool,
+) -> Result<PathBuf> {
+    Ok(super::engine_switch::active_path(
+        &base_state_path(dir, name, allow_archived)?,
+        config,
+    ))
 }
 
 fn set_metadata(dir: &Path, meta: &Metadata) -> Result<()> {
@@ -178,7 +190,7 @@ fn set_metadata(dir: &Path, meta: &Metadata) -> Result<()> {
     }
 }
 
-fn list(dir: &Path, config: &BotConfig) -> Result<Vec<serde_json::Value>> {
+pub(super) fn thread_names(dir: &Path) -> Result<Vec<(String, bool)>> {
     let mut names = vec![main_thread()];
     let root = dir.join("chats");
     match fs::symlink_metadata(&root) {
@@ -206,16 +218,29 @@ fn list(dir: &Path, config: &BotConfig) -> Result<Vec<serde_json::Value>> {
         Err(e) => return Err(e.into()),
     }
     names[1..].sort();
-    let runs = ops::history(dir)?;
     names
         .into_iter()
         .map(|name| {
-            let session = load_session_at(&state_path(dir, &name, true)?, config)?;
+            let archived = metadata(dir, &name)?.is_some_and(|m| m.archived);
+            Ok((name, archived))
+        })
+        .collect()
+}
+
+fn list(dir: &Path, config: &BotConfig) -> Result<Vec<serde_json::Value>> {
+    let runs = ops::history(dir)?;
+    thread_names(dir)?
+        .into_iter()
+        .map(|(name, _)| {
+            let session = load_session_at(&state_path(dir, config, &name, true)?, config)?;
+            let refs =
+                super::engine_switch::session_refs(&base_state_path(dir, &name, true)?, config)?;
             let meta = metadata(dir, &name)?;
             Ok(json!({
                 "name": name,
                 "archived": meta.as_ref().is_some_and(|m| m.archived),
                 "session_id": session.map(|s| s.session_id),
+                "engine_sessions": refs,
                 "created_at_unix": meta.map(|m| m.created_at_unix),
                 "last_run": runs.iter().find(|r| r.thread == name)
             }))
@@ -232,12 +257,13 @@ fn open(dir: &Path, db: Option<&Path>, thread: &str) -> Result<()> {
 
 fn open_locked(dir: &Path, db: Option<&Path>, thread: &str, lock: &File) -> Result<()> {
     let config = load_config(dir)?;
-    let state_path = state_path(dir, thread, false)?;
+    let state_path = state_path(dir, &config, thread, false)?;
     let (work, db) = work_and_db(dir, &config, db)?;
     let mut session = load_session_at(&state_path, &config)?;
     let started = SystemTime::now().duration_since(UNIX_EPOCH)?;
     let mut run = Run {
         id: Uuid::new_v4(),
+        agent: Some(config.agent),
         trigger: "chat".into(),
         thread: thread.to_owned(),
         trigger_name: None,
@@ -368,10 +394,10 @@ pub(super) fn execute(command: ChatCommand, db: Option<&Path>) -> Result<()> {
             json: as_json,
         } => {
             let dir = dir.canonicalize()?;
+            let queue_lock = chat_queue::lock(&dir)?;
             let config = load_config(&dir)?;
             let (_, db) = work_and_db(&dir, &config, db)?;
-            let queue_lock = chat_queue::lock(&dir)?;
-            state_path(&dir, &thread, false)?;
+            state_path(&dir, &config, &thread, false)?;
             // A real lock error must not leave a message the caller believes
             // was rejected. A busy lock (None) is a normal submission.
             let lock = try_run_lock(&dir)?;
@@ -427,11 +453,11 @@ pub(super) fn execute(command: ChatCommand, db: Option<&Path>) -> Result<()> {
         }
         ChatCommand::Retry { dir, id } => {
             let dir = dir.canonicalize()?;
-            load_config(&dir)?;
             let queue_lock = chat_queue::lock(&dir)?;
             let lock = run_lock(&dir)?;
+            let config = load_config(&dir)?;
             let previous = chat_queue::record(&dir, id)?.ok_or("Message inconnu.")?;
-            state_path(&dir, &previous.pending.thread, false)?;
+            state_path(&dir, &config, &previous.pending.thread, false)?;
             let new_id = chat_queue::retry(&dir, id)?;
             println!("Message relancé : {new_id}.");
             drop(queue_lock);
@@ -443,8 +469,8 @@ pub(super) fn execute(command: ChatCommand, db: Option<&Path>) -> Result<()> {
 fn set_archived(dir: &Path, thread: &str, archived: bool) -> Result<()> {
     let queue_lock = chat_queue::lock(dir)?;
     let lock = run_lock(dir)?;
-    load_config(dir)?;
-    state_path(dir, thread, true)?;
+    let config = load_config(dir)?;
+    state_path(dir, &config, thread, true)?;
     if archived && chat_queue::list(dir)?.iter().any(|p| p.thread == thread) {
         return Err("Fil avec des messages en attente ; traite la file avant l'archivage.".into());
     }

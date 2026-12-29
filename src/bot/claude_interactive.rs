@@ -1,6 +1,6 @@
 use super::{
-    Agent, BotConfig, Profile, PromptMode, Session, check_claude, launch::Launch, preamble,
-    put_json, read_json, todo_mcp,
+    Agent, BotConfig, Profile, PromptMode, Session, bot_tools, check_claude, launch::Launch,
+    preamble, put_json, read_json, todo_mcp,
 };
 use crate::store::Result;
 use std::{env, fs, io::ErrorKind, path::Path, process::Command};
@@ -16,15 +16,18 @@ pub(super) fn configure(
     db: &Path,
     config: &BotConfig,
     id: Uuid,
-    resume: bool,
+    state_path: &Path,
 ) -> Result<(TempPath, NamedTempFile)> {
-    let instructions = preamble(dir, &launch.work, db, &config.id, config.system_prompt_mode)?;
+    let resume = state_path.is_file();
+    let instructions = preamble(dir, &launch.work, db, config, state_path)?;
     let prompt_file: &Path = instructions.as_ref();
-    let mcp_base = if config.profile == Profile::Dedicated {
+    let mut mcp_base = if config.profile == Profile::Dedicated {
         read_json(&dir.join("mcp.json"))?
     } else {
         serde_json::json!({"mcpServers": {}})
     };
+    bot_tools::claude_servers(dir, config, &mut mcp_base)?;
+    bot_tools::configure_env(cmd, config)?;
     let mcp_config = todo_mcp::claude_config(db, &config.id, mcp_base)?;
     cmd.env("BOTINUUM_BOT", &config.id)
         .args(["--system-prompt-snapshot", "off"])
@@ -53,10 +56,13 @@ pub(super) fn configure(
     cmd.arg("--mcp-config")
         .arg(std::path::absolute(mcp_config.path())?)
         .arg("--allowedTools")
-        .arg(format!(
-            "{},Edit(/MEMORY.md),Write(/MEMORY.md)",
-            todo_mcp::permissions()
-        ));
+        .arg(bot_tools::claude_permissions(dir, config)?);
+    if let Some(model) = &config.model {
+        cmd.arg("--model").arg(model);
+    }
+    if let Some(effort) = &config.reasoning_effort {
+        cmd.arg("--effort").arg(effort);
+    }
     Ok((instructions, mcp_config))
 }
 
@@ -88,7 +94,15 @@ pub(super) fn interactive(
     cmd.env("CLAUDE_CODE_DISABLE_AGENT_VIEW", "1")
         .env("CLAUDE_CODE_DISABLE_BG_EXIT_HANDOFF", "1")
         .args(["--permission-mode", "default"]);
-    let _launch_files = configure(&mut cmd, dir, launch, db, config, next.session_id, resume)?;
+    let _launch_files = configure(
+        &mut cmd,
+        dir,
+        launch,
+        db,
+        config,
+        next.session_id,
+        state_path,
+    )?;
     // Reserve the identity before starting the process, just as a wake does.
     // Once the engine starts, never silently switch the user's conversation.
     if !resume {
