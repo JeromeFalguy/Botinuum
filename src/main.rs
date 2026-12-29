@@ -89,7 +89,12 @@ enum Command {
         json: bool,
     },
     #[command(hide = true)]
-    TodoMcp,
+    TodoMcp {
+        #[arg(long)]
+        dir: Option<PathBuf>,
+    },
+    #[command(hide = true)]
+    AutomationCommandHelper,
     #[command(hide = true)]
     McpProxy {
         #[arg(long)]
@@ -228,6 +233,9 @@ fn run(cli: Cli) -> Result<()> {
     if let Command::Bot { command } = cli.command {
         return bot::execute(command, cli.db.as_deref());
     }
+    if let Command::AutomationCommandHelper = &cli.command {
+        return bot::automation_command_helper();
+    }
     if let Command::McpProxy { dir, name, expect } = &cli.command {
         return bot::mcp_proxy(dir, name, expect);
     }
@@ -237,7 +245,7 @@ fn run(cli: Cli) -> Result<()> {
     };
     let command = match cli.command {
         Command::Bot { .. } => unreachable!(),
-        Command::TodoMcp => return bot::todo_mcp::serve(&path, bot),
+        Command::TodoMcp { dir } => return bot::todo_mcp::serve(&path, bot, dir.as_deref()),
         Command::Context => {
             println!("{}", context_text(bot, &path)?);
             return Ok(());
@@ -353,7 +361,11 @@ fn run(cli: Cli) -> Result<()> {
                 }
             })
         }
-        Command::Context | Command::TodoMcp | Command::McpProxy { .. } | Command::Bot { .. } => {
+        Command::Context
+        | Command::TodoMcp { .. }
+        | Command::McpProxy { .. }
+        | Command::AutomationCommandHelper
+        | Command::Bot { .. } => {
             unreachable!()
         }
     }

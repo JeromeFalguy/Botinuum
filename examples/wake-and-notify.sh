@@ -3,6 +3,7 @@
 set -eu
 
 if [ -n "${BOTINUUM_NOTIFY:-}" ]; then
+    command -v jq >/dev/null 2>&1 || { echo "jq est requis pour filtrer le résumé JSON de notification." >&2; exit 2; }
     case "$BOTINUUM_NOTIFY" in
         /*) test -x "$BOTINUUM_NOTIFY" || { echo "Notifier non exécutable." >&2; exit 2; } ;;
         *) echo "BOTINUUM_NOTIFY doit être un chemin absolu." >&2; exit 2 ;;
@@ -15,11 +16,11 @@ notify_exit=0
 if [ -n "$output" ]; then
     printf '%s\n' "$output"
     if [ -n "${BOTINUUM_NOTIFY:-}" ]; then
-        case "$output" in
-            *'"status":"succeeded"'*|*'"status":"failed"'*|*'"status":"precheck_error"'*)
-                printf '%s\n' "$output" | "$BOTINUUM_NOTIFY" || notify_exit=$?
-                ;;
-        esac
+        # Match the top-level status only, not a nested pre-check command
+        # status, and never forward its captured stdout/stderr to the bridge.
+        if printf '%s\n' "$output" | jq -e 'type == "object" and (.status == "succeeded" or .status == "failed" or .status == "precheck_error")' >/dev/null; then
+            printf '%s\n' "$output" | jq -c 'del(.precheck.command.stdout, .precheck.command.stderr)' | "$BOTINUUM_NOTIFY" || notify_exit=$?
+        fi
     fi
 fi
 if [ "$run_exit" -ne 0 ]; then

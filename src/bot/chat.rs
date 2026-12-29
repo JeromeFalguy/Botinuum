@@ -54,6 +54,15 @@ pub enum ChatCommand {
         #[arg(long)]
         thread: String,
     },
+    /// Lire les résultats d’automatisations livrés à ce fil (sans appel moteur).
+    Results {
+        #[arg(long, default_value = ".")]
+        dir: PathBuf,
+        #[arg(long, default_value = "main")]
+        thread: String,
+        #[arg(long)]
+        json: bool,
+    },
     /// Envoyer un message ; s'il y a un tour actif, mettre en file.
     Send {
         #[arg(long, default_value = ".")]
@@ -113,7 +122,10 @@ fn private_dir(path: &Path) -> Result<()> {
         builder.mode(0o700);
     }
     match builder.create(path) {
-        Ok(()) => Ok(()),
+        Ok(()) => super::sync_dir(
+            path.parent()
+                .ok_or("Dossier parent de conversation absent.")?,
+        ),
         Err(e) if e.kind() == ErrorKind::AlreadyExists && fs::symlink_metadata(path)?.is_dir() => {
             Ok(())
         }
@@ -184,6 +196,7 @@ fn set_metadata(dir: &Path, meta: &Metadata) -> Result<()> {
             let temp = tempfile::Builder::new().prefix(".new-").tempdir_in(&root)?;
             put_json(&temp.path().join("meta.json"), meta)?;
             fs::rename(temp.path(), thread)?;
+            super::sync_dir(&root)?;
             Ok(())
         }
         Err(e) => Err(e.into()),
@@ -227,6 +240,21 @@ pub(super) fn thread_names(dir: &Path) -> Result<Vec<(String, bool)>> {
         .collect()
 }
 
+pub(super) fn create_thread_locked(dir: &Path, name: &str) -> Result<()> {
+    validate_thread(name)?;
+    if name == "main" || metadata(dir, name)?.is_some() {
+        return Err("Ce fil existe déjà.".into());
+    }
+    set_metadata(
+        dir,
+        &Metadata {
+            name: name.into(),
+            archived: false,
+            created_at_unix: unix_time()?,
+        },
+    )
+}
+
 fn list(dir: &Path, config: &BotConfig) -> Result<Vec<serde_json::Value>> {
     let runs = ops::history(dir)?;
     thread_names(dir)?
@@ -236,13 +264,17 @@ fn list(dir: &Path, config: &BotConfig) -> Result<Vec<serde_json::Value>> {
             let refs =
                 super::engine_switch::session_refs(&base_state_path(dir, &name, true)?, config)?;
             let meta = metadata(dir, &name)?;
+            let mut last_run = runs.iter().find(|r| r.thread == name).cloned();
+            if let Some(run) = &mut last_run {
+                ops::refresh_delivery(dir, run)?;
+            }
             Ok(json!({
                 "name": name,
                 "archived": meta.as_ref().is_some_and(|m| m.archived),
                 "session_id": session.map(|s| s.session_id),
                 "engine_sessions": refs,
                 "created_at_unix": meta.map(|m| m.created_at_unix),
-                "last_run": runs.iter().find(|r| r.thread == name)
+                "last_run": last_run
             }))
         })
         .collect()
@@ -269,15 +301,21 @@ fn open_locked(dir: &Path, db: Option<&Path>, thread: &str, lock: &File) -> Resu
         trigger_name: None,
         event_id: None,
         started_at_unix: started.as_secs(),
+        scheduled_at_unix: None,
+        original_at_unix: None,
+        retry_of: None,
+        precheck: None,
+        delivery_error: None,
+        delivery_status: None,
         started_at_unix_us: Some(started.as_micros().try_into()?),
         finished_at_unix: None,
         mode: if session.is_some() { "resume" } else { "start" }.into(),
         session_id: session.as_ref().map(|s| s.session_id),
         status: "running".into(),
     };
-    let log = dir
-        .join("runs")
-        .join(format!("{}-{}.json", run.started_at_unix, run.id));
+    super::sync_dir(dir)?;
+    let log =
+        launch::child_dir(dir, "runs")?.join(format!("{}-{}.json", run.started_at_unix, run.id));
     put_json(&log, &run)?;
     let result = launch::Launch::prepare(dir, work, &config, false)
         .and_then(|launch| launch.hold_lock(lock))
@@ -384,6 +422,11 @@ pub(super) fn execute(command: ChatCommand, db: Option<&Path>) -> Result<()> {
                 }
             }
             Ok(())
+        }
+        ChatCommand::Results { dir, thread, json } => {
+            let dir = dir.canonicalize()?;
+            base_state_path(&dir, &thread, true)?;
+            super::automation::thread_results(&dir, &thread, json)
         }
         ChatCommand::Archive { dir, thread } => set_archived(&dir.canonicalize()?, &thread, true),
         ChatCommand::Reopen { dir, thread } => set_archived(&dir.canonicalize()?, &thread, false),

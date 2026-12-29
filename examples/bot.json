@@ -6,7 +6,10 @@
     "matin": {
       "type": "schedule",
       "prompt": "Examine les items ouverts de ma todo. N'en ferme aucun.",
-      "preCheck": { "type": "todoOpen" }
+      "preCheck": { "type": "todoOpen" },
+      "schedule": { "cron": "0 8 * * 1-5", "timezone": "UTC" },
+      "thread": { "type": "main" },
+      "destination": { "type": "notification" }
     },
     "signal": {
       "type": "event",
