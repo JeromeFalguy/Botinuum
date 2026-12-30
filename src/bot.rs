@@ -9,7 +9,10 @@ mod codex;
 mod configuration;
 mod engine_switch;
 mod launch;
+mod memory_history;
+mod memory_maintenance;
 mod ops;
+mod orca_import;
 mod scheduler;
 mod task_decisions;
 mod task_transfer;
@@ -61,6 +64,8 @@ pub enum BotCommand {
     },
     /// Préparer une mission, puis créer le bot après confirmation du brouillon.
     Create(configuration::Create),
+    /// Importer les éléments relus d’un dossier d’export Orca vers un nouveau bot.
+    ImportOrca(orca_import::ImportOrca),
     /// Afficher ou modifier le modèle et l’effort au prochain lancement.
     Configure(configuration::Configure),
     /// Prévisualiser ou confirmer un changement de moteur avec reprise de contexte.
@@ -82,6 +87,11 @@ pub enum BotCommand {
         #[arg(long, requires = "apply")]
         expect_revision: Option<String>,
     },
+    /// Régler et relire le rangement périodique de la mémoire.
+    MemoryMaintenance {
+        #[command(subcommand)]
+        command: memory_maintenance::MaintenanceCommand,
+    },
     /// Gérer les automatisations, leur pause, leurs relances et leurs résultats.
     Automation {
         #[command(subcommand)]
@@ -101,6 +111,11 @@ pub enum BotCommand {
     Transfer {
         #[command(subcommand)]
         command: task_transfer::TransferCommand,
+    },
+    /// Consulter et restaurer l’historique de la mémoire.
+    Memory {
+        #[command(subcommand)]
+        command: memory_history::MemoryCommand,
     },
     /// Gérer les questions et attentes de tâches.
     Task {
@@ -317,11 +332,14 @@ pub fn execute(command: BotCommand, db: Option<&Path>) -> Result<()> {
             protect_control || (profile == Profile::Dedicated && !no_protect_control),
         ),
         BotCommand::Create(args) => configuration::create(args),
+        BotCommand::ImportOrca(args) => orca_import::execute(args),
         BotCommand::Configure(args) => configuration::configure(args),
+        BotCommand::MemoryMaintenance { command } => memory_maintenance::execute(command),
         BotCommand::Automation { command } => automation::execute(command, db),
         BotCommand::Scheduler { command } => scheduler::execute(command, db),
         BotCommand::AutomationProposal { command } => automation_proposals::execute(command, db),
         BotCommand::Transfer { command } => task_transfer::execute(command, db),
+        BotCommand::Memory { command } => memory_history::execute(command),
         BotCommand::Task { command } => task_decisions::execute(command, db),
         BotCommand::Decisions { dir } => task_decisions::decisions(dir, db),
         BotCommand::Worktree { command } => task_worktree::execute(command, db),
@@ -559,6 +577,25 @@ fn init_with_soul(
     protect_control: bool,
     soul: &str,
 ) -> Result<()> {
+    create_layout(dir, id, agent, profile, protect_control, soul)?;
+    let canonical = dir.canonicalize()?;
+    let work = if protect_control {
+        canonical.join("work")
+    } else {
+        canonical.clone()
+    };
+    memory_history::capture(&canonical, &work, None, "init")?;
+    println!("Bot {id} créé dans {}.", dir.display());
+    Ok(())
+}
+fn create_layout(
+    dir: &Path,
+    id: &str,
+    agent: Agent,
+    profile: Profile,
+    protect_control: bool,
+    soul: &str,
+) -> Result<()> {
     if !valid_bot_name(id) {
         return Err("ID de bot invalide.".into());
     }
@@ -615,7 +652,6 @@ fn init_with_soul(
             },
         )?;
     }
-    println!("Bot {id} créé dans {}.", dir.display());
     Ok(())
 }
 fn login(dir: &Path) -> Result<()> {
@@ -743,17 +779,7 @@ fn preamble_text(dir: &Path, work: &Path, db: &Path, id: &str) -> Result<String>
     if soul.trim().is_empty() {
         return Err("Le fichier SOUL.md est vide.".into());
     }
-    let memory_path = work.join("MEMORY.md");
-    let memory = match read_text(&memory_path) {
-        Err(error)
-            if error
-                .downcast_ref::<std::io::Error>()
-                .is_some_and(|io_error| io_error.kind() == std::io::ErrorKind::NotFound) =>
-        {
-            String::new()
-        }
-        result => result?,
-    };
+    let memory = memory_history::read_memory(work)?.unwrap_or_default();
     let common = if dir == work {
         String::new()
     } else {
@@ -888,6 +914,9 @@ fn wake_locked(
         Wake::Configured(req) => {
             admission = Some(automation::control_lock(dir)?);
             let t = automation::validate_request(&config, req)?;
+            if req.trigger == memory_maintenance::TRIGGER {
+                memory_maintenance::validate_trigger(&config, t)?;
+            }
             if req.automatic && ops::is_paused(dir, &config, &req.trigger)? {
                 if output == Some(true) {
                     println!(
@@ -974,9 +1003,18 @@ fn wake_locked(
     } else {
         manual_thread.to_owned()
     };
+    let maintenance = request.is_some_and(|req| req.trigger == memory_maintenance::TRIGGER);
     let state_path = chat::state_path(dir, &config, &thread, false)?;
-    let code_workspace = chat::workspace_for_thread(dir, &config, &thread, &db)?;
-    let mut session = load_session_at(&state_path, &config)?;
+    let code_workspace = if maintenance {
+        None
+    } else {
+        chat::workspace_for_thread(dir, &config, &thread, &db)?
+    };
+    let mut session = if maintenance {
+        None
+    } else {
+        load_session_at(&state_path, &config)?
+    };
     let resume = session.is_some();
     let started = SystemTime::now().duration_since(UNIX_EPOCH)?;
     let trigger = spec.map_or("manual", |t| {
@@ -1007,10 +1045,18 @@ fn wake_locked(
         delivery_status: None,
         started_at_unix_us: Some(started.as_micros().try_into()?),
         finished_at_unix: None,
-        mode: if resume { "resume" } else { "start" }.into(),
+        mode: if maintenance {
+            "memory-maintenance"
+        } else if resume {
+            "resume"
+        } else {
+            "start"
+        }
+        .into(),
         session_id: session.as_ref().map(|s| s.session_id),
         status: "running".into(),
     };
+    memory_history::before_run(dir, &work, run.id)?;
     if let Some(req) = request {
         automation::save_input(dir, &run, req.event_data.as_ref(), &db)?;
     }
@@ -1054,37 +1100,48 @@ fn wake_locked(
                     config.id
                 );
             }
-            let result = launch::Launch::prepare(dir, work.clone(), &config, false)
-                .and_then(|launch| launch.with_code_workspace(code_workspace))
-                .and_then(|launch| launch.hold_lock(lock))
-                .and_then(|launch| match config.agent {
-                    Agent::Claude => {
-                        let s = session.get_or_insert_with(|| Session {
-                            bot_id: config.id.clone(),
-                            agent: config.agent,
-                            profile: config.profile,
-                            protect_control: config.protect_control,
-                            session_id: Uuid::new_v4(),
-                            system_prompt_mode: config.system_prompt_mode,
-                        });
-                        run_claude(dir, &launch, &db, &config, &state_path, s, &message)
-                    }
-                    Agent::Codex => codex::run(
-                        dir,
-                        &launch,
-                        &db,
-                        &config,
-                        &state_path,
-                        &mut session,
-                        &message,
-                    ),
-                });
+            let result = if maintenance {
+                memory_maintenance::generate(dir, &work, &config, lock, run_id)
+            } else {
+                launch::Launch::prepare(dir, work.clone(), &config, false)
+                    .and_then(|launch| launch.with_code_workspace(code_workspace))
+                    .and_then(|launch| launch.hold_lock(lock))
+                    .and_then(|launch| match config.agent {
+                        Agent::Claude => {
+                            let s = session.get_or_insert_with(|| Session {
+                                bot_id: config.id.clone(),
+                                agent: config.agent,
+                                profile: config.profile,
+                                protect_control: config.protect_control,
+                                session_id: Uuid::new_v4(),
+                                system_prompt_mode: config.system_prompt_mode,
+                            });
+                            run_claude(dir, &launch, &db, &config, &state_path, s, &message)
+                        }
+                        Agent::Codex => codex::run(
+                            dir,
+                            &launch,
+                            &db,
+                            &config,
+                            &state_path,
+                            &mut session,
+                            &message,
+                        ),
+                    })
+            };
             if result.is_err() {
                 status = "failed";
             }
             result.map(Some)
         }
     };
+    let memory_checkpoint = memory_history::capture(dir, &work, Some(run.id), "after-run");
+    if let Err(error) = &memory_checkpoint {
+        eprintln!(
+            "Historique mémoire : {}",
+            crate::visible(&error.to_string())
+        );
+    }
     run.session_id = if state_path.is_file() {
         session.as_ref().map(|s| s.session_id)
     } else {
