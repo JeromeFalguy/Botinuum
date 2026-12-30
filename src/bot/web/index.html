@@ -1,0 +1,196 @@
+<!doctype html>
+<html lang="fr">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <meta name="color-scheme" content="dark" />
+    <title>Botinuum · Console</title>
+    <link rel="stylesheet" href="/style.css" />
+    <script defer src="/app.js"></script>
+  </head>
+  <body>
+    <a class="skip-link" href="#workspace">Aller au contenu</a>
+    <main id="login" class="login-screen">
+      <section class="login-card" aria-labelledby="login-title">
+        <div class="brand">
+          <svg viewBox="0 0 32 32" aria-hidden="true">
+            <path
+              d="M5 10 16 4l11 6v12l-11 6L5 22Z"
+              fill="none"
+              stroke="currentColor"
+              stroke-width="2"
+            />
+            <path
+              d="M5 10l11 6 11-6M16 16v12M11 7l11 6v12"
+              fill="none"
+              stroke="currentColor"
+              stroke-width="2"
+            /></svg
+          ><span>botinuum<span class="brand-dot">.</span></span>
+        </div>
+        <p class="eyebrow">CONSOLE PERSONNELLE</p>
+        <h1 id="login-title">Connectez votre console</h1>
+        <p>
+          Collez le jeton affiché au lancement du serveur local. Ce jeton reste
+          en mémoire dans cet onglet.
+        </p>
+        <form id="login-form">
+          <label for="token">Jeton d'accès</label>
+          <input
+            id="token"
+            type="password"
+            required
+            autocomplete="off"
+            spellcheck="false"
+            maxlength="256"
+          />
+          <button class="primary" type="submit">
+            Ouvrir la console <span aria-hidden="true">→</span>
+          </button>
+        </form>
+        <p id="login-error" role="alert" class="error" hidden></p>
+        <p class="small muted">
+          Accès local · vos bots restent sur votre machine
+        </p>
+      </section>
+    </main>
+    <div id="shell" class="shell" hidden>
+      <aside id="sidebar" class="sidebar" aria-label="Navigation principale">
+        <div class="sidebar-head">
+          <div class="brand">
+            <svg viewBox="0 0 32 32" aria-hidden="true">
+              <path
+                d="M5 10 16 4l11 6v12l-11 6L5 22Z"
+                fill="none"
+                stroke="currentColor"
+                stroke-width="2"
+              />
+              <path
+                d="M5 10l11 6 11-6M16 16v12M11 7l11 6v12"
+                fill="none"
+                stroke="currentColor"
+                stroke-width="2"
+              /></svg
+            ><span>botinuum<span class="brand-dot">.</span></span>
+          </div>
+          <button
+            id="close-menu"
+            class="icon-button mobile-only"
+            type="button"
+            aria-label="Fermer le menu"
+          >
+            ×
+          </button>
+        </div>
+        <p class="sidebar-subtitle">VOTRE ESPACE DE TRAVAIL</p>
+        <form id="search-form" class="search-form" role="search">
+          <svg viewBox="0 0 24 24" aria-hidden="true" class="icon">
+            <circle cx="10" cy="10" r="6" />
+            <path d="m14.5 14.5 5 5" />
+          </svg>
+          <input
+            id="search-input"
+            type="search"
+            maxlength="200"
+            placeholder="Rechercher…"
+            aria-label="Rechercher bots et tâches"
+          />
+          <button aria-label="Lancer la recherche" type="submit">↵</button>
+        </form>
+        <nav class="main-nav">
+          <button
+            class="nav-button"
+            id="nav-home"
+            data-view="home"
+            type="button"
+          >
+            <svg viewBox="0 0 24 24" class="icon" aria-hidden="true">
+              <rect x="3" y="3" width="7" height="7" rx="1" />
+              <rect x="14" y="3" width="7" height="7" rx="1" />
+              <rect x="3" y="14" width="7" height="7" rx="1" />
+              <rect x="14" y="14" width="7" height="7" rx="1" />
+            </svg>
+            Vue d’ensemble
+          </button>
+          <button
+            class="nav-button"
+            id="nav-decisions"
+            data-view="decisions"
+            type="button"
+          >
+            <svg viewBox="0 0 24 24" class="icon" aria-hidden="true">
+              <path d="M4 5h16v13H9l-5 4Z" />
+              <path d="M8 9h8M8 13h5" />
+            </svg>
+            Décisions <span id="nav-count" class="nav-count" hidden></span>
+          </button>
+        </nav>
+        <div class="sidebar-scroll" id="roster-nav"></div>
+        <div class="sidebar-footer">
+          <div class="connection">
+            <span class="status-dot"></span><span>Session locale</span>
+          </div>
+          <button id="logout" class="text-button" type="button">
+            Déconnexion
+          </button>
+        </div>
+      </aside>
+      <div id="mobile-shade" class="mobile-shade" hidden></div>
+      <div class="main-shell">
+        <header class="topbar">
+          <button
+            id="open-menu"
+            type="button"
+            class="icon-button mobile-only"
+            aria-label="Ouvrir le menu"
+            aria-controls="sidebar"
+            aria-expanded="false"
+          >
+            <svg viewBox="0 0 24 24" class="icon" aria-hidden="true">
+              <path d="M4 6h16M4 12h16M4 18h16" />
+            </svg>
+          </button>
+          <div class="breadcrumbs">
+            <span>Console</span><span aria-hidden="true">/</span
+            ><strong id="breadcrumb">Vue d’ensemble</strong>
+          </div>
+          <button
+            id="refresh"
+            aria-label="Actualiser"
+            type="button"
+            class="secondary icon-text"
+          >
+            <svg viewBox="0 0 24 24" aria-hidden="true" class="icon">
+              <path d="M20 6v5h-5M4 18v-5h5" />
+              <path
+                d="M5.2 9a7 7 0 0 1 11.6-3L20 11M4 13l3.2 5A7 7 0 0 0 18.8 15"
+              /></svg
+            ><span>Actualiser</span>
+          </button>
+        </header>
+        <div id="workspace" class="workspace" tabindex="-1">
+          <div id="notification" class="notice" role="status" hidden></div>
+          <div id="page"></div>
+        </div>
+        <footer class="main-footer">
+          <span>Botinuum · Console locale</span
+          ><span>Autonomie sous contrôle.</span>
+        </footer>
+      </div>
+    </div>
+    <dialog id="modal" aria-labelledby="modal-title">
+      <form method="dialog" class="dialog-head">
+        <h2 id="modal-title"></h2>
+        <button
+          class="icon-button"
+          aria-label="Fermer"
+          value="cancel"
+          type="submit"
+        >
+          ×
+        </button>
+      </form>
+      <div id="modal-content"></div>
+    </dialog>
+  </body>
+</html>
