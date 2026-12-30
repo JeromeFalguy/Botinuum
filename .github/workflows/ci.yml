@@ -62,3 +62,7 @@ jobs:
         run: python3 tests/codex_interactive_smoke.py target/debug/botinuum
       - name: Protected Claude/Codex round trip, simulated models only
         run: python3 tests/engine_switch_smoke.py target/debug/botinuum
+      - name: Reviewed memory maintenance, real Claude and Codex, simulated models only
+        run: |
+          python3 tests/memory_maintenance_smoke.py target/debug/botinuum --agent claude --protect-control
+          python3 tests/memory_maintenance_smoke.py target/debug/botinuum --agent codex --protect-control

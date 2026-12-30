@@ -556,6 +556,116 @@ Changer de mode ne modifie pas les permissions du moteur. La mission n’est
 pas un verrou : pour un bot de revue incapable de publier, donne-lui un
 accès GitLab en lecture seule. La logique MR ne fait pas partie de Botinuum.
 
+### Historique de la mémoire
+
+Le lanceur conserve les versions **observées** de `MEMORY.md` (dans
+`work/` quand `protectControl` est actif), avant et après chaque tour
+headless ou ouverture du terminal natif, y compris les tours échoués. Deux
+versions successives identiques ne sont pas dupliquées. Les anciens bots
+commencent avec le premier contenu observé. Si le lanceur est interrompu, la
+prochaine commande de mémoire ou le prochain tour récupère le dernier contenu
+présent lorsque le verrou redevient libre. Ce n'est pas une sauvegarde de
+chaque frappe ni de versions écrasées entre deux observations.
+
+```bash
+botinuum bot memory list --dir "$BOT"
+botinuum bot memory show --dir "$BOT" --id "$VERSION"
+botinuum bot memory diff --dir "$BOT" --from "$VERSION"
+# Aperçu de la restauration et empreinte attendue :
+botinuum bot memory restore --dir "$BOT" --id "$VERSION"
+botinuum bot memory restore --dir "$BOT" --id "$VERSION" --apply --expect "$EMPREINTE"
+```
+
+Les commandes renvoient du JSON, avec le contenu exact et/ou un diff borné
+(les lignes communes en tête et en fin sont omises). `diff --to UUID` permet
+de comparer deux versions historiques. La restauration refuse un aperçu
+périmé, garde la version courante dans l'historique et crée une nouvelle
+version sans réécrire les anciennes. L'absence du fichier est distinguée
+d'un fichier vide.
+
+Les versions sont stockées dans `memory-history/` à la racine du bot (hors
+`work/` pour les bots protégés), avec des permissions privées. Un bot
+non protégé conserve le modèle de confiance coopératif ; l'historique
+n'est pas une frontière de sécurité ni un chiffrement. Ne place jamais de
+secrets dans MEMORY.md et traite aussi ses sauvegardes comme sensibles.
+Le fichier doit être UTF-8, ordinaire, sans liens symboliques/physiques,
+et limité à 64 Kio. Si un moteur produit une mémoire illisible ou trop
+grande, le journal du tour conserve le résultat réel et signale l'échec
+du checkpoint sur stderr. Corrige le fichier localement avant le prochain
+lancement. Les versions précédentes restent consultables via
+`list --saved-only` (sans lire le fichier endommagé) et `show`. Déplace
+le fichier endommagé de côté avant de restaurer une version valide.
+
+La limite est de 1 000 versions. Aucun ancien contenu n'est supprimé
+automatiquement ; lorsqu'elle est atteinte, les nouveaux tours refusent
+de démarrer avant une purge explicite et confirmée. Par exemple pour
+conserver les 100 versions les plus récentes :
+
+```bash
+botinuum bot memory prune --dir "$BOT" --keep 100
+botinuum bot memory prune --dir "$BOT" --keep 100 --apply --expect "$EMPREINTE"
+```
+
+### Entretien périodique de la mémoire
+
+Sur un **profil dédié** (Claude ou Codex), opt-in : le planning existant lance
+un tour éphémère au prochain créneau UTC, avec le modèle/effort configurés pour
+ce bot. Il ne transmet que la mémoire actuelle à réorganiser, sans SOUL,
+transcript, todo, skills ou MCP Botinuum. Il n'ouvre ni ne remplace le fil
+principal. Les outils de commande et les hooks sont désactivés avec les options
+natives ; Codex désactive aussi apps/plugins et les notifications de profil.
+Claude conserve les paramètres utilisateur de son
+profil dédié (connexion) ; Codex refuse les MCP natifs de son profil, mais les
+MCP déclarés dans bot.json ne sont pas chargés. On ne réutilise pas un profil
+partagé car les paramètres et extensions personnels/entreprise ne peuvent pas
+être isolés de façon vérifiée tout en gardant la connexion native. Aucun jeton
+supplémentaire ni clé API n'est requis si le profil dédié est déjà connecté.
+Utilise un profil dédié de confiance ; le modèle configuré est sollicité et
+peut consommer ton abonnement ou des crédits. Le mode protégé limite en plus
+les écritures à un dossier temporaire et au profil natif : MEMORY.md et les
+propositions sont hors de ce périmètre, pas une isolation des lectures. Le mode
+non protégé conserve le modèle de confiance coopératif.
+
+```bash
+# Activer le dimanche à 06:00 UTC ; bot scheduler serve/tick doit fonctionner.
+botinuum bot memory-maintenance enable --dir "$BOT" --cron '0 6 * * 0'
+# Essayer maintenant (consomme un tour du moteur si aucun brouillon ne reste).
+botinuum bot automation run --dir "$BOT" --trigger botinuum-memory-maintenance
+# Pauser ou reprendre comme toutes les automatisations.
+botinuum bot automation pause --dir "$BOT" --trigger botinuum-memory-maintenance
+botinuum bot automation resume --dir "$BOT" --trigger botinuum-memory-maintenance
+botinuum bot memory-maintenance list --dir "$BOT"
+botinuum bot memory-maintenance preview --dir "$BOT" --id "$PROPOSITION"
+botinuum bot memory-maintenance apply --dir "$BOT" --id "$PROPOSITION" --expect "$REVISION"
+# Ou rejeter avec la même révision relue :
+botinuum bot memory-maintenance reject --dir "$BOT" --id "$PROPOSITION" --expect "$REVISION"
+```
+
+Une seule proposition en attente à la fois : les échéances suivantes ne
+sollicitent pas le modèle tant qu'elle n'est pas traitée. Le diff et les deux
+textes exacts sont disponibles via `preview`, le principal MEMORY.md n'est
+changé qu'après confirmation de la révision. Si son contenu a changé depuis
+la génération, il faut rejeter et régénérer (comparaison des octets, pas de
+fusion automatique). L'application capture l'historique avant/après ; une
+reprise après interruption ne remplace pas à nouveau un contenu déjà identique.
+Les propositions en attente sont aussi signalées dans `bot decisions`.
+La routine journalise son réveil comme les autres déclencheurs, sans UUID de
+conversation. Un échec du modèle ne remplace pas la mémoire. Aucun modèle réel
+n'est appelé par les tests automatisés.
+
+Les propositions sont des données privées dans `memory-proposals/`, hors
+`work/` en mode protégé. Elles contiennent les versions avant et après même
+après rejet ; ne pas les publier. Limite 1000. Purge explicite des propositions
+traitées uniquement (les propositions en attente ne sont jamais supprimées) :
+
+```bash
+botinuum bot memory-maintenance prune --dir "$BOT" --keep 20
+botinuum bot memory-maintenance prune --dir "$BOT" --keep 20 --apply --expect "$EMPREINTE"
+```
+
+Cette purge est distincte de `bot memory prune` ; les deux stockages sont à
+considérer lors d'une demande de suppression de données mémorisées.
+
 ### Compétences propres au bot
 
 Dépose les compétences à charger dans le dossier du bot, par exemple :
@@ -1200,3 +1310,7 @@ limitations Git liées aux renames entre dossiers restent à vérifier.
 ## Licence
 
 [MIT](LICENSE).
+
+## Import d’un bot Orca
+
+[Procédure d’import sélectif d’un dossier d’export relu](docs/import-orca.md) : aperçu, confirmation, nouveau bot et horaires en pause.

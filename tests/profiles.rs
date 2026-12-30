@@ -30,6 +30,7 @@ if [ "$PWD" = "$(dirname "$PWD")/work" ]; then
     if (echo changed > ../state.json) 2>/dev/null; then exit 17; fi
     if (touch ../runs/forged.json) 2>/dev/null; then exit 18; fi
     if (mv ../runs ../renamed-runs) 2>/dev/null; then exit 19; fi
+    if (touch ../memory-history/forged.json) 2>/dev/null; then exit 20; fi
     shift 4
 fi
 test "${10:-}" = "--mcp-config"
@@ -127,6 +128,15 @@ fn exercise(profile: &str, protect: bool) {
     }
     ok(first);
     ok(run());
+    let history = cli(root)
+        .args(["bot", "memory", "list", "--dir"])
+        .arg(&bot)
+        .output()
+        .unwrap();
+    assert!(history.status.success(), "{history:?}");
+    let versions: Value = serde_json::from_slice(&history.stdout).unwrap();
+    assert_eq!(versions.as_array().unwrap().len(), 3);
+    assert_eq!(versions[0]["reason"], "after-run");
     let work = if protect {
         bot.join("work")
     } else {

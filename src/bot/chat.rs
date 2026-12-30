@@ -380,11 +380,12 @@ pub(super) fn open_locked(dir: &Path, db: Option<&Path>, thread: &str, lock: &Fi
         session_id: session.as_ref().map(|s| s.session_id),
         status: "running".into(),
     };
+    super::memory_history::before_run(dir, &work, run.id)?;
     super::sync_dir(dir)?;
     let log =
         launch::child_dir(dir, "runs")?.join(format!("{}-{}.json", run.started_at_unix, run.id));
     put_json(&log, &run)?;
-    let result = launch::Launch::prepare(dir, work, &config, false)
+    let result = launch::Launch::prepare(dir, work.clone(), &config, false)
         .and_then(|launch| launch.with_code_workspace(code_workspace))
         .and_then(|launch| launch.hold_lock(lock))
         .and_then(|launch| match config.agent {
@@ -400,6 +401,12 @@ pub(super) fn open_locked(dir: &Path, db: Option<&Path>, thread: &str, lock: &Fi
                 codex::interactive(dir, &launch, &db, &config, &state_path, &mut session)
             }
         });
+    if let Err(error) = super::memory_history::capture(dir, &work, Some(run.id), "after-chat") {
+        eprintln!(
+            "Historique mémoire : {}",
+            crate::visible(&error.to_string())
+        );
+    }
     run.session_id = if state_path.is_file() {
         session.as_ref().map(|s| s.session_id)
     } else {

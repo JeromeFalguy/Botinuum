@@ -504,6 +504,7 @@ pub(super) fn decisions(dirs: Vec<PathBuf>, db: Option<&Path>) -> Result<()> {
                 .into_iter()
                 .filter(|r| r["status"] == "pending_confirmation")
                 .collect::<Vec<_>>();
+            let memory_proposals = super::memory_maintenance::pending(&dir, &config)?;
             let mut native_chat = None;
             if dir.join(".run.lock").exists() && try_run_lock(&dir)?.is_none() {
                 if let Some(run) = ops::history(&dir)?
@@ -517,7 +518,7 @@ pub(super) fn decisions(dirs: Vec<PathBuf>, db: Option<&Path>) -> Result<()> {
                 }
             }
             Ok(Some(
-                json!({"bot":config.id,"dir":dir,"questions":questions,"automation_proposals":proposals,"native_chat":native_chat}),
+                json!({"bot":config.id,"dir":dir,"questions":questions,"automation_proposals":proposals,"memory_proposals":memory_proposals,"native_chat":native_chat}),
             ))
         })();
         match entry {
