@@ -290,6 +290,61 @@ pub fn list_limited(
         .collect::<rusqlite::Result<_>>()?)
 }
 
+/// Read-only, minimal projection for owner roster search. Never creates or
+/// migrates a SQLite database while looking for items.
+pub fn search_titles(
+    path: &Path,
+    bot: &str,
+    needle_lower: &str,
+    number: Option<i64>,
+    limit: usize,
+) -> Result<Vec<(i64, String, String)>> {
+    if limit == 0 {
+        return Ok(Vec::new());
+    }
+    let path = std::path::absolute(path)?;
+    match fs::symlink_metadata(&path) {
+        Ok(_) => {}
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(e) => return Err(e.into()),
+    }
+    for parent in path.ancestors().skip(1) {
+        if !fs::symlink_metadata(parent)?.is_dir() {
+            return Err("Dossier de base de tâche non ordinaire.".into());
+        }
+    }
+    assert_db_files(&path)?;
+    let db = Connection::open_with_flags(
+        path,
+        rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_NOFOLLOW,
+    )?;
+    db.busy_timeout(Duration::from_secs(5))?;
+    let exists: bool = db.query_row(
+        "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE name='items' AND type='table')",
+        [],
+        |row| row.get(0),
+    )?;
+    if !exists {
+        return Ok(Vec::new());
+    }
+    let mut statement = db.prepare(
+        "SELECT id,substr(title,1,240),substr(state,1,16) FROM items WHERE bot=? ORDER BY id",
+    )?;
+    let mut rows = statement.query([bot])?;
+    let mut results = Vec::new();
+    while let Some(row) = rows.next()? {
+        let id: i64 = row.get(0)?;
+        let title: String = row.get(1)?;
+        if number == Some(id) || title.to_lowercase().contains(needle_lower) {
+            results.push((id, title, row.get(2)?));
+            if results.len() == limit {
+                break;
+            }
+        }
+    }
+    Ok(results)
+}
+
 pub fn get(db: &Connection, bot: &str, id: i64) -> Result<Item> {
     db.query_row(
         &format!("{SELECT} WHERE bot=? AND id=?"),

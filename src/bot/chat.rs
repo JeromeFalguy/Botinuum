@@ -103,6 +103,8 @@ struct Metadata {
     created_at_unix: u64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     worktree: Option<super::task_worktree::Binding>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    group: Option<Uuid>,
 }
 
 pub(super) fn main_thread() -> String {
@@ -246,6 +248,7 @@ pub(super) fn create_thread_locked(dir: &Path, name: &str) -> Result<()> {
     validate_thread(name)?;
     if name == "main"
         || super::task_worktree::reserved_thread(name)
+        || reserved_group_thread(name)
         || metadata(dir, name)?.is_some()
     {
         return Err("Ce fil existe déjà.".into());
@@ -257,6 +260,7 @@ pub(super) fn create_thread_locked(dir: &Path, name: &str) -> Result<()> {
             archived: false,
             created_at_unix: unix_time()?,
             worktree: None,
+            group: None,
         },
     )
 }
@@ -297,10 +301,46 @@ pub(super) fn ensure_worktree_thread_locked(
                 archived: false,
                 created_at_unix: unix_time()?,
                 worktree: Some(binding.clone()),
+                group: None,
             },
         ),
     }
 }
+/// Reserve the generated group thread namespace; old ordinary threads are
+/// otherwise unaffected. The exact owner group binding is never replaced.
+fn reserved_group_thread(name: &str) -> bool {
+    name.strip_prefix("group-")
+        .is_some_and(|s| s.len() == 32 && Uuid::parse_str(s).is_ok())
+}
+
+pub(super) fn verify_group_thread(dir: &Path, name: &str, group: Uuid) -> Result<()> {
+    if name != format!("group-{}", group.simple())
+        || !metadata(dir, name)?.is_some_and(|m| m.group == Some(group) && m.worktree.is_none())
+    {
+        return Err("Fil de groupe absent ou associé à un autre contexte.".into());
+    }
+    Ok(())
+}
+
+pub(super) fn ensure_group_thread_locked(dir: &Path, name: &str, group: Uuid) -> Result<()> {
+    if name != format!("group-{}", group.simple()) {
+        return Err("Nom de fil de groupe invalide.".into());
+    }
+    if metadata(dir, name)?.is_some() {
+        return verify_group_thread(dir, name, group);
+    }
+    set_metadata(
+        dir,
+        &Metadata {
+            name: name.into(),
+            archived: false,
+            created_at_unix: unix_time()?,
+            worktree: None,
+            group: Some(group),
+        },
+    )
+}
+
 pub(super) fn workspace_for_thread(
     dir: &Path,
     config: &BotConfig,
@@ -320,7 +360,7 @@ pub(super) fn workspace_for_thread(
     }
 }
 
-fn list(dir: &Path, config: &BotConfig) -> Result<Vec<serde_json::Value>> {
+pub(super) fn list(dir: &Path, config: &BotConfig) -> Result<Vec<serde_json::Value>> {
     let runs = ops::history(dir)?;
     thread_names(dir)?
         .into_iter()
@@ -338,6 +378,7 @@ fn list(dir: &Path, config: &BotConfig) -> Result<Vec<serde_json::Value>> {
                 "archived": meta.as_ref().is_some_and(|m| m.archived),
                 "session_id": session.map(|s| s.session_id),
                 "worktree": meta.as_ref().and_then(|m| m.worktree.as_ref()),
+                "group": meta.as_ref().and_then(|m| m.group),
                 "engine_sessions": refs,
                 "created_at_unix": meta.map(|m| m.created_at_unix),
                 "last_run": last_run
@@ -482,6 +523,7 @@ pub(super) fn execute(command: ChatCommand, db: Option<&Path>) -> Result<()> {
             validate_thread(&name)?;
             if name == "main"
                 || super::task_worktree::reserved_thread(&name)
+                || reserved_group_thread(&name)
                 || metadata(&dir, &name)?.is_some()
             {
                 return Err("Ce fil existe déjà.".into());
@@ -493,6 +535,7 @@ pub(super) fn execute(command: ChatCommand, db: Option<&Path>) -> Result<()> {
                     archived: false,
                     created_at_unix: unix_time()?,
                     worktree: None,
+                    group: None,
                 },
             );
             drop(lock);
@@ -619,6 +662,7 @@ fn set_archived(dir: &Path, thread: &str, archived: bool) -> Result<()> {
         archived: false,
         created_at_unix: unix_time()?,
         worktree: None,
+        group: None,
     });
     meta.archived = archived;
     let result = set_metadata(dir, &meta);

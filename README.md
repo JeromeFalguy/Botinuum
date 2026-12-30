@@ -22,6 +22,10 @@ Le [guide du relais GitHub/GitLab](relay/README.md) couvre son déploiement.
 
 Si le binaire n’est pas encore accessible, vérifie que `$HOME/.cargo/bin` est dans le PATH. Pour l’essayer sans l’installer : `cargo run -- --help`.
 
+### Console locale et organisation
+
+Le [guide de la console](docs/console.md) montre comment inscrire tes bots existants, gérer groupes/dossiers/favoris, rechercher les tâches et ouvrir le tableau de bord web local. Tu peux accéder à un serveur distant via un tunnel SSH privé sans exposer de port HTTP.
+
 ### Utiliser une todo
 
 ```bash

@@ -6,7 +6,10 @@ use clap::Subcommand;
 use rusqlite::{Connection, TransactionBehavior};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
-use std::path::{Path, PathBuf};
+use std::{
+    io::Write,
+    path::{Path, PathBuf},
+};
 use uuid::Uuid;
 
 #[derive(Subcommand)]
@@ -326,12 +329,20 @@ fn waiting_rows(dir: &Path, db: &Connection, bot: &str) -> Result<Vec<Value>> {
     }
     Ok(rows)
 }
-fn print(value: &Value) -> Result<()> {
-    println!("{}", serde_json::to_string_pretty(value)?);
+fn print(out: &mut dyn Write, value: &Value) -> Result<()> {
+    writeln!(out, "{}", serde_json::to_string_pretty(value)?)?;
     Ok(())
 }
 
 pub(super) fn execute(command: TaskCommand, db: Option<&Path>) -> Result<()> {
+    execute_to(command, db, &mut std::io::stdout())
+}
+
+pub(super) fn execute_to(
+    command: TaskCommand,
+    db: Option<&Path>,
+    out: &mut dyn Write,
+) -> Result<()> {
     let dir = match &command {
         TaskCommand::List { dir }
         | TaskCommand::History { dir, .. }
@@ -347,7 +358,7 @@ pub(super) fn execute(command: TaskCommand, db: Option<&Path>) -> Result<()> {
     let mut db = store::open_checked(&db_path)?;
     let bot = &config.id;
     match command {
-        TaskCommand::List { .. } => print(&json!(waiting_rows(&dir, &db, bot)?)),
+        TaskCommand::List { .. } => print(out, &json!(waiting_rows(&dir, &db, bot)?)),
         TaskCommand::History { item, .. } => {
             store::get(&db, bot, item)?;
             let _queue = chat_queue::lock(&dir)?;
@@ -359,7 +370,7 @@ pub(super) fn execute(command: TaskCommand, db: Option<&Path>) -> Result<()> {
                     Ok(value)
                 })
                 .collect::<Result<Vec<_>>>()?;
-            print(&json!(rows))
+            print(out, &json!(rows))
         }
         TaskCommand::Preview { id, .. } => {
             let _queue = chat_queue::lock(&dir)?;
@@ -368,6 +379,7 @@ pub(super) fn execute(command: TaskCommand, db: Option<&Path>) -> Result<()> {
                 return Err("Cette attente n'est pas une question.".into());
             }
             print(
+                out,
                 &json!({"question":wait,"item_title":store::get(&db,bot,wait.item_id)?.title,"revision":revision(&dir,&db_path,&wait)?,"answer_status":queue_status(&dir,&wait)?}),
             )
         }
@@ -407,6 +419,7 @@ pub(super) fn execute(command: TaskCommand, db: Option<&Path>) -> Result<()> {
             }
             let _queue = chat_queue::lock(&dir)?;
             print(
+                out,
                 &json!({"id":id,"thread":wait.thread,"status":chat_queue::record(&dir,id)?.ok_or("Réponse manquante de la file.")?.status}),
             )
         }
@@ -423,7 +436,7 @@ pub(super) fn execute(command: TaskCommand, db: Option<&Path>) -> Result<()> {
             }
             store::close_wait(&tx, bot, &wait.id)?;
             tx.commit()?;
-            print(&json!({"id":id,"status":"dismissed"}))
+            print(out, &json!({"id":id,"status":"dismissed"}))
         }
         TaskCommand::Ask {
             item,
@@ -433,16 +446,19 @@ pub(super) fn execute(command: TaskCommand, db: Option<&Path>) -> Result<()> {
             ..
         } => {
             chat::state_path(&dir, &config, &thread, false)?;
-            print(&json!(store::create_wait(
-                &mut db,
-                bot,
-                item,
-                &thread,
-                session(&dir, &config, &thread)?,
-                "question",
-                &text,
-                &context
-            )?))
+            print(
+                out,
+                &json!(store::create_wait(
+                    &mut db,
+                    bot,
+                    item,
+                    &thread,
+                    session(&dir, &config, &thread)?,
+                    "question",
+                    &text,
+                    &context
+                )?),
+            )
         }
         TaskCommand::WaitExternal {
             item,
@@ -452,16 +468,19 @@ pub(super) fn execute(command: TaskCommand, db: Option<&Path>) -> Result<()> {
             ..
         } => {
             chat::state_path(&dir, &config, &thread, false)?;
-            print(&json!(store::create_wait(
-                &mut db,
-                bot,
-                item,
-                &thread,
-                session(&dir, &config, &thread)?,
-                "external",
-                &reason,
-                &context
-            )?))
+            print(
+                out,
+                &json!(store::create_wait(
+                    &mut db,
+                    bot,
+                    item,
+                    &thread,
+                    session(&dir, &config, &thread)?,
+                    "external",
+                    &reason,
+                    &context
+                )?),
+            )
         }
         TaskCommand::ResumeExternal { id, .. } => {
             let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
@@ -471,13 +490,17 @@ pub(super) fn execute(command: TaskCommand, db: Option<&Path>) -> Result<()> {
             }
             store::close_wait(&tx, bot, &wait.id)?;
             tx.commit()?;
-            print(&json!({"id":id,"status":"resumed"}))
+            print(out, &json!({"id":id,"status":"resumed"}))
         }
     }
 }
 
 /// Owner-scoped inventory, no discovery outside explicit bot directories.
 pub(super) fn decisions(dirs: Vec<PathBuf>, db: Option<&Path>) -> Result<()> {
+    print(&mut std::io::stdout(), &decision_rows(dirs, db)?)
+}
+
+pub(super) fn decision_rows(dirs: Vec<PathBuf>, db: Option<&Path>) -> Result<Value> {
     let mut rows = Vec::new();
     let mut seen = std::collections::BTreeSet::new();
     for candidate in dirs {
@@ -527,5 +550,5 @@ pub(super) fn decisions(dirs: Vec<PathBuf>, db: Option<&Path>) -> Result<()> {
             Err(e) => rows.push(json!({"dir":candidate,"error":e.to_string()})),
         }
     }
-    print(&json!(rows))
+    Ok(json!(rows))
 }

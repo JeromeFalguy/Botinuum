@@ -10,7 +10,7 @@ use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::{
     fs::{self, File, OpenOptions},
-    io::{ErrorKind, Read},
+    io::{ErrorKind, Read, Write},
     path::{Path, PathBuf},
 };
 use uuid::Uuid;
@@ -307,7 +307,15 @@ pub(super) fn pending(dir: &Path, config: &BotConfig) -> Result<Vec<Value>> {
     Ok(rows)
 }
 
-pub(super) fn execute(command: ProposalCommand, _db: Option<&Path>) -> Result<()> {
+pub(super) fn execute(command: ProposalCommand, db: Option<&Path>) -> Result<()> {
+    execute_to(command, db, &mut std::io::stdout())
+}
+
+pub(super) fn execute_to(
+    command: ProposalCommand,
+    _db: Option<&Path>,
+    out: &mut dyn Write,
+) -> Result<()> {
     let dir = match &command {
         ProposalCommand::List { dir }
         | ProposalCommand::Preview { dir, .. }
@@ -322,18 +330,19 @@ pub(super) fn execute(command: ProposalCommand, _db: Option<&Path>) -> Result<()
     match command {
         ProposalCommand::List { .. } => {
             let rows = pending(&dir, &config)?;
-            println!("{}", serde_json::to_string_pretty(&rows)?);
+            writeln!(out, "{}", serde_json::to_string_pretty(&rows)?)?;
         }
         ProposalCommand::Preview { id, .. } => {
             let p = preview(&dir, &config, id)?;
-            println!(
+            writeln!(
+                out,
                 "{}",
                 serde_json::to_string_pretty(&json!({
                     "id":id,"status":"pending_confirmation","name":p.draft.name,"source_thread":p.draft.source_thread,"trigger":p.draft.trigger,
                     "revision":p.revision,
                     "warning":"Confirmer enregistre la règle, y compris les commandes éventuelles et leur exécution future. Ne confirme que si le déclencheur, le fil et la destination sont voulus."
                 }))?
-            );
+            )?;
         }
         ProposalCommand::Apply { id, expect, .. } => {
             let p = preview(&dir, &config, id)?;
@@ -363,10 +372,11 @@ pub(super) fn execute(command: ProposalCommand, _db: Option<&Path>) -> Result<()
             put_json(&dir.join("bot.json"), &raw)?;
             // Retain the original draft as audit data. Its revision is now
             // stale and its name is registered, so it cannot be applied twice.
-            println!(
+            writeln!(
+                out,
                 "{}",
                 json!({"id":id,"name":p.draft.name,"status":"registered"})
-            );
+            )?;
         }
         ProposalCommand::Reject { id, expect, .. } => {
             let p = preview(&dir, &config, id)?;
@@ -377,7 +387,7 @@ pub(super) fn execute(command: ProposalCommand, _db: Option<&Path>) -> Result<()
                 );
             }
             reject_draft(&p.draft_path)?;
-            println!("{}", json!({"id":id,"status":"rejected"}));
+            writeln!(out, "{}", json!({"id":id,"status":"rejected"}))?;
         }
     }
     Ok(())

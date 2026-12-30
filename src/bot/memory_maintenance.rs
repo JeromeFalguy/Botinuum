@@ -288,6 +288,10 @@ fn load(dir: &Path, config: &BotConfig, id: Uuid) -> Result<(PathBuf, Proposal)>
 }
 
 pub(super) fn execute(command: MaintenanceCommand) -> Result<()> {
+    execute_to(command, &mut std::io::stdout())
+}
+
+pub(super) fn execute_to(command: MaintenanceCommand, out: &mut dyn std::io::Write) -> Result<()> {
     let dir = match &command {
         MaintenanceCommand::Enable { dir, .. }
         | MaintenanceCommand::List { dir }
@@ -316,18 +320,19 @@ pub(super) fn execute(command: MaintenanceCommand) -> Result<()> {
                     })
                 })
                 .collect::<Vec<_>>();
-            println!("{}", serde_json::to_string_pretty(&rows)?);
+            writeln!(out, "{}", serde_json::to_string_pretty(&rows)?)?;
             Ok(())
         }
         MaintenanceCommand::Preview { id, .. } => {
             let (_, p) = load(&dir, &config, id)?;
             let current = memory_history::read_memory(&work)?;
-            println!(
+            writeln!(
+                out,
                 "{}",
                 memory_history::printable_json(
                     &json!({"id":p.id,"status":p.status,"revision":p.revision()?,"before":p.base,"after":p.candidate,"diff":memory_history::diff(&p.base,&Some(p.candidate.clone())),"stale":p.base != current && current.as_deref() != Some(&p.candidate)})
                 )?
-            );
+            )?;
             Ok(())
         }
         MaintenanceCommand::Apply { id, expect, .. } => {
@@ -350,7 +355,7 @@ pub(super) fn execute(command: MaintenanceCommand) -> Result<()> {
             memory_history::capture(&dir, &work, None, "applied_memory_maintenance")?;
             p.status = Status::Applied;
             put_json(&path, &p)?;
-            println!("Proposition {id} appliquée.");
+            writeln!(out, "Proposition {id} appliquée.")?;
             Ok(())
         }
         MaintenanceCommand::Prune {
@@ -390,12 +395,13 @@ pub(super) fn execute(command: MaintenanceCommand) -> Result<()> {
                     }
                 }
             }
-            println!(
+            writeln!(
+                out,
                 "{}",
                 serde_json::to_string_pretty(
                     &json!({"remove":removal,"expect":token,"applied":apply})
                 )?
-            );
+            )?;
             Ok(())
         }
         MaintenanceCommand::Reject { id, expect, .. } => {
@@ -408,7 +414,7 @@ pub(super) fn execute(command: MaintenanceCommand) -> Result<()> {
             }
             p.status = Status::Rejected;
             put_json(&path, &p)?;
-            println!("Proposition {id} rejetée.");
+            writeln!(out, "Proposition {id} rejetée.")?;
             Ok(())
         }
     };

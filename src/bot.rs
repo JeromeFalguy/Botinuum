@@ -8,16 +8,19 @@ mod claude_interactive;
 mod codex;
 mod configuration;
 mod engine_switch;
+mod group;
 mod launch;
 mod memory_history;
 mod memory_maintenance;
 mod ops;
 mod orca_import;
+pub(crate) mod organization;
 mod scheduler;
 mod task_decisions;
 mod task_transfer;
 mod task_worktree;
 pub(crate) mod todo_mcp;
+mod web;
 
 use crate::{context_text, store::Result, valid_bot_name};
 use automation::{ScheduledOutcome, scheduled_wake};
@@ -45,6 +48,10 @@ const MEMORY: &str =
 
 #[derive(Subcommand)]
 pub enum BotCommand {
+    /// Registre propriétaire, dossiers de présentation, favoris et recherche.
+    Roster(organization::RosterArgs),
+    /// Tableau de bord web local du propriétaire (boucle locale uniquement).
+    Web(web::WebCommand),
     /// Créer un dossier de bot (il ne doit pas exister).
     Init {
         #[arg(long)]
@@ -146,6 +153,11 @@ pub enum BotCommand {
         expect: Uuid,
         #[arg(long, default_value = "main")]
         thread: String,
+    },
+    /// Gérer les conversations de groupe des bots inscrits.
+    Group {
+        #[command(subcommand)]
+        command: group::GroupCommand,
     },
     /// Ouvrir et gérer les conversations persistantes du bot.
     Chat {
@@ -317,6 +329,8 @@ pub(crate) fn mcp_proxy(dir: &Path, name: &str, expect: &str) -> Result<()> {
 
 pub fn execute(command: BotCommand, db: Option<&Path>) -> Result<()> {
     match command {
+        BotCommand::Roster(args) => organization::execute(args, db),
+        BotCommand::Web(args) => web::serve(args, db),
         BotCommand::Init {
             dir,
             id,
@@ -366,6 +380,7 @@ pub fn execute(command: BotCommand, db: Option<&Path>) -> Result<()> {
             thread,
         } => reset_session(&dir, expect, &thread, db),
         BotCommand::Chat { command } => chat::execute(command, db),
+        BotCommand::Group { command } => group::execute(command, db),
         BotCommand::Run {
             dir,
             prompt,

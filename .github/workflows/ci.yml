@@ -40,7 +40,7 @@ jobs:
           npm install --prefix "$RUNNER_TEMP/engines" --no-audit --no-fund @anthropic-ai/claude-code@2.1.353 @openai/codex@0.149.0
           echo "$RUNNER_TEMP/engines/node_modules/.bin" >> "$GITHUB_PATH"
           python3 -m venv "$RUNNER_TEMP/test-venv"
-          "$RUNNER_TEMP/test-venv/bin/pip" install pexpect==4.9.0
+          "$RUNNER_TEMP/test-venv/bin/pip" install pexpect==4.9.0 playwright==1.62.0
       - name: Guided creation, simulated Claude model only
         run: python3 tests/guided_create_smoke.py target/debug/botinuum
       - name: Native Claude, simulated model only
@@ -66,3 +66,11 @@ jobs:
         run: |
           python3 tests/memory_maintenance_smoke.py target/debug/botinuum --agent claude --protect-control
           python3 tests/memory_maintenance_smoke.py target/debug/botinuum --agent codex --protect-control
+      - name: Real mixed native group, simulated models only
+        run: python3 tests/group_smoke.py target/debug/botinuum --protect-control
+      - name: Real mixed native group through authenticated HTTP, simulated models only
+        run: python3 tests/group_web_native_smoke.py target/debug/botinuum --protect-control
+      - name: Local browser console end-to-end, fake local engine only
+        run: |
+          "$RUNNER_TEMP/test-venv/bin/python" -m playwright install --with-deps chromium
+          "$RUNNER_TEMP/test-venv/bin/python" tests/web_browser_smoke.py target/debug/botinuum
