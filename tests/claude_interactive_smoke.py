@@ -96,7 +96,10 @@ def smoke(binary, claude, profile, protect, root, requests, server_url):
         "NO_PROXY": "localhost,127.0.0.1",
         "no_proxy": "localhost,127.0.0.1",
     }
-    (cfg / "settings.json").write_text(json.dumps({"env": settings_env}), encoding="utf-8")
+    (cfg / "settings.json").write_text(json.dumps({
+        "env": settings_env,
+        "permissions": {"defaultMode": "default", "ask": ["Bash"]},
+    }), encoding="utf-8")
     if profile == "shared":
         env.update(settings_env)
     initial_settings = {
@@ -118,7 +121,7 @@ def smoke(binary, claude, profile, protect, root, requests, server_url):
     for path in (home / ".claude.json", cfg / ".claude.json"):
         path.write_text(json.dumps(initial_settings), encoding="utf-8")
 
-    def native(prompt=None):
+    def native(prompt=None, check_permission=False):
         child = pexpect.spawn(
             str(binary), ["bot", "chat", "open", "--dir", str(bot)],
             env=env, cwd=str(work), encoding="utf-8", timeout=40,
@@ -135,7 +138,30 @@ def smoke(binary, claude, profile, protect, root, requests, server_url):
                 child.send(prompt)
                 time.sleep(0.5)
                 child.send("\r")
-                child.expect("LOCAL-ANSWER")
+                if check_permission:
+                    gap = r"(?:\s|\x1b\[[0-?]*[ -/]*[@-~])+"
+                    child.expect(gap.join(["Do", "you", "want", "to", "proceed"]))
+                    child.expect(gap.join(["esc", "to", "cancel"]))
+                    decisions = json.loads(subprocess.check_output(
+                        [binary, "bot", "decisions", "--dir", bot], env=env, timeout=5,
+                    ))
+                    assert decisions[0]["native_permissions"] == [
+                        {"agent": "claude", "thread": "main", "tool": "Bash"},
+                    ], decisions
+                    time.sleep(1)
+                    child.send("\x1b")
+                    deadline = time.monotonic() + 8
+                    while time.monotonic() < deadline:
+                        decisions = json.loads(subprocess.check_output(
+                            [binary, "bot", "decisions", "--dir", bot], env=env, timeout=5,
+                        ))
+                        if decisions[0]["native_chat"] and not decisions[0]["native_permissions"]:
+                            break
+                        time.sleep(0.2)
+                    else:
+                        raise AssertionError(f"Cancelled permission still visible: {decisions}")
+                else:
+                    child.expect("LOCAL-ANSWER")
                 time.sleep(2)
             child.send("/exit")
             time.sleep(0.5)
@@ -146,6 +172,11 @@ def smoke(binary, claude, profile, protect, root, requests, server_url):
         finally:
             child.close(force=True)
         assert child.exitstatus == 0, (child.exitstatus, child.signalstatus)
+        if check_permission:
+            decisions = json.loads(subprocess.check_output(
+                [binary, "bot", "decisions", "--dir", bot], env=env, timeout=5,
+            ))
+            assert not decisions[0]["native_permissions"], decisions
 
     state_path = bot / "state.json"
 
@@ -256,6 +287,8 @@ def smoke(binary, claude, profile, protect, root, requests, server_url):
     assert_bot_tools(exact_turns, work)
     assert all("mcp__btu_inventory_" in body for body in exact_turns), "Common MCP tools missing from Claude model context"
     print(f"{profile}, protected={protect}: native/headless/native same session {original_id}")
+    native("NATIVE-PERMISSION-SENTINEL", check_permission=True)
+    print("Claude: real terminal permission appeared in the inbox and cleared on cancellation.")
 
 
 def main():
@@ -287,6 +320,12 @@ def main():
                 self.wfile.write(b"{}")
                 return
             requests.append(data)
+            last_message = data["messages"][-1]
+            permission_probe = last_message.get("role") == "user" and any(
+                block.get("type") == "text" and block.get("text") == "NATIVE-PERMISSION-SENTINEL"
+                for block in (last_message["content"] if isinstance(last_message["content"], list)
+                              else [{"type": "text", "text": last_message["content"]}])
+            )
             message = {
                 "id": f"msg_test_{len(requests)}", "type": "message",
                 "role": "assistant", "model": data.get("model", "claude-opus-5-5"),
@@ -309,6 +348,16 @@ def main():
                      "usage": {"output_tokens": 3}},
                     {"type": "message_stop"},
                 ]
+                if permission_probe:
+                    events[1] = {
+                        "type": "content_block_start", "index": 0, "content_block": {
+                            "type": "tool_use", "id": "toolu_permission_test", "name": "Bash", "input": {},
+                        },
+                    }
+                    events[2]["delta"] = {"type": "input_json_delta", "partial_json": json.dumps({
+                        "command": "printf native-permission-smoke", "description": "Exercice local de permission",
+                    })}
+                    events[4]["delta"]["stop_reason"] = "tool_use"
                 for event in events:
                     self.wfile.write(
                         f"event: {event['type']}\ndata: {json.dumps(event)}\n\n".encode()

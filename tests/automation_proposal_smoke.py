@@ -179,7 +179,9 @@ def main():
                     "NO_PROXY": "localhost,127.0.0.1",
                     "no_proxy": "localhost,127.0.0.1",
                 }
-                (cfg / "settings.json").write_text(json.dumps({"env": settings_env}), encoding="utf-8")
+                (cfg / "settings.json").write_text(json.dumps({
+                    "env": settings_env, "permissions": {"defaultMode": "default"},
+                }), encoding="utf-8")
                 initial_settings = {
                     "hasCompletedOnboarding": True, "numStartups": 10, "theme": "dark",
                     "projects": {str(work): {

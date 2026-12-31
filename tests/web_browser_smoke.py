@@ -62,11 +62,21 @@ class Fixture:
     def prepare(self):
         config=[('revue','Priorise les demandes de fusion et prépare les points de revue.','Développement',True),('homelab','Surveille les services et prépare les rapports d’incident.','Infrastructure',True),('veille','Résume les évolutions utiles de l’écosystème Rust.','Développement',False)]
         for bot,mission,folder,favorite in config:
-            self.bot(bot,'init','--id',bot,'--profile','shared')
+            self.bot(bot,'init','--id',bot,'--no-protect-control','--profile','dedicated' if bot == 'homelab' else 'shared')
             (self.root/bot/'SOUL.md').write_text(mission+'\n')
             self.roster_cmd('add','--dir',self.root/bot)
             self.roster_cmd('folder','--bot',bot,'--name',folder)
             self.roster_cmd('favorite','--bot',bot,'--value',str(favorite).lower())
+        before = "# Mémoire\n\nVérifier la contrainte d’origine.\n"
+        after = "# Mémoire\n\nVérifier la contrainte réorganisée.\n"
+        (self.root/'homelab'/'MEMORY.md').write_text(before)
+        proposals = self.root/'homelab'/'memory-proposals'
+        proposals.mkdir(mode=0o700)
+        proposal_id = str(uuid.uuid4())
+        (proposals/f'{proposal_id}.json').write_text(json.dumps({
+            'id': proposal_id, 'bot_id': 'homelab', 'created_at_unix': int(time.time()),
+            'base': before, 'candidate': after, 'status': 'pending',
+        }))
         self.bot('revue','chat','send','--prompt','Prépare les deux revues prioritaires du matin.','--json')
         self.bot('revue','chat','send','--prompt','Peux-tu ouvrir un item pour le second point ?','--json')
         task=json.loads(self.cli('--bot','revue','add','--key','contract','--title','Vérifier le contrat API','--json'))
@@ -110,13 +120,21 @@ def main():
                 # Actual pending decision, prior to mutation.
                 desktop.get_by_role('button',name='Décisions').first.click();desktop.get_by_role('heading',name='Boîte de décisions').wait_for()
                 if args.screenshots: desktop.screenshot(path=args.screenshots/'botinuum-decisions.png')
+                desktop.locator('.decision').filter(has_text='Entretien mémoire').get_by_role('button',name='Examiner').click()
+                desktop.get_by_role('heading',name='Mémoire proposée').wait_for()
+                assert desktop.locator('#modal-content pre').all_text_contents() == [
+                    "# Mémoire\n\nVérifier la contrainte d’origine.\n",
+                    "# Mémoire\n\nVérifier la contrainte réorganisée.\n",
+                ]
+                assert desktop.get_by_role('button',name='Confirmer',exact=True).is_enabled()
+                desktop.keyboard.press('Escape')
                 # Capture a mobile view before changing fixture state.
                 mobile=browser.new_page(viewport={'width':390,'height':844},device_scale_factor=1,is_mobile=True,has_touch=True)
                 mobile.goto(url);mobile.get_by_label("Jeton d'accès").fill(token);mobile.get_by_role('button',name='Ouvrir la console').click();mobile.get_by_role('heading',name='Vue d’ensemble').wait_for();mobile.get_by_role('button',name='Ouvrir le menu').click();mobile.locator('#roster-nav').get_by_role('button',name='revue').first.click();mobile.get_by_role('heading',name='Conversation',exact=True).wait_for();assert mobile.evaluate('document.documentElement.scrollWidth <= window.innerWidth');mobile.wait_for_function("getComputedStyle(document.getElementById('sidebar')).visibility === 'hidden'")
                 if args.screenshots: mobile.screenshot(path=args.screenshots/'botinuum-mobile.png')
                 mobile.close()
                 # Resolve the actual durable question with its real revision.
-                desktop.get_by_role('button',name='Examiner').first.click();desktop.get_by_label('Votre réponse').fill('Oui, vérifier les consommateurs.');desktop.get_by_role('button',name='Répondre et reprendre').click();desktop.get_by_text('Décision confirmée.').wait_for()
+                desktop.locator('.decision').filter(has_text='Le changement de contrat est-il volontaire ?').get_by_role('button',name='Examiner').click();desktop.get_by_label('Votre réponse').fill('Oui, vérifier les consommateurs.');desktop.get_by_role('button',name='Répondre et reprendre').click();desktop.get_by_text('Décision confirmée.').wait_for()
                 desktop.get_by_role('searchbox').fill('contrat');desktop.get_by_role('button',name='Lancer la recherche').click();desktop.get_by_text('Vérifier le contrat API',exact=False).first.wait_for()
                 desktop.locator('#roster-nav').get_by_role('button',name='revue').first.click();desktop.get_by_label('Votre message').fill('<img src=x onerror=alert(1)>');desktop.get_by_role('button',name='Envoyer').click();desktop.get_by_text('Message accepté dans la file.').wait_for();wait_for_text(desktop,'<img src=x onerror=alert(1)>');assert not desktop.locator('.message img').count()
                 # Verify queue persistence and native session reuse on another actual CLI process.

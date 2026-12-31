@@ -21,6 +21,7 @@ promptfile=
 mcp=
 allowed=
 permission=
+settings=
 while [ $# -gt 0 ]; do
     case "$1" in
       --print) print=yes; shift ;;
@@ -33,13 +34,17 @@ while [ $# -gt 0 ]; do
       --strict-mcp-config) strict=yes; shift ;;
       --allowedTools) allowed=$2; shift 2 ;;
       --setting-sources) test "$2" = user; shift 2 ;;
-      --settings) test -f "$2"; shift 2 ;;
+      --settings) test -f "$2"; settings=$2; shift 2 ;;
       *) echo "Unexpected argument: $1" >&2; exit 97 ;;
     esac
 done
 test "$snapshot" = off
 if [ "$print" = no ]; then
-    test "$permission" = default
+    test -z "$permission"
+    grep -q '"PermissionRequest"' "$settings"
+    if [ "$PWD" = "$(dirname "$PWD")/work" ]; then
+        grep -Eq '"defaultMode" *: *"plan"' "$settings"
+    fi
     test "$CLAUDE_CODE_DISABLE_AGENT_VIEW" = 1
     test "$CLAUDE_CODE_DISABLE_BG_EXIT_HANDOFF" = 1
 fi
@@ -134,6 +139,11 @@ fn run(profile: &str, protect: bool) {
         .output()
         .unwrap());
     let work = if protect {
+        fs::write(
+            bot.join("claude-settings.json"),
+            r#"{"permissions":{"defaultMode":"plan"}}"#,
+        )
+        .unwrap();
         bot.join("work")
     } else {
         bot.clone()

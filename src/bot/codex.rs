@@ -301,6 +301,7 @@ pub(super) fn interactive(
     config: &BotConfig,
     state_path: &Path,
     session: &mut Option<Session>,
+    observation: &super::native_permissions::Observation,
 ) -> Result<()> {
     let instructions = thread_preamble_text(dir, &launch.work, db, config, state_path)?;
     bot_tools::check_codex_servers(launch, config)?;
@@ -415,6 +416,7 @@ pub(super) fn interactive(
     if no_daemon {
         cmd.arg("--no-daemon");
     }
+    observation.codex_hooks(&mut cmd)?;
     let status = cmd
         .arg(existing.session_id.to_string())
         .stdin(Stdio::inherit())

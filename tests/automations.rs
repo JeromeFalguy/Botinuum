@@ -33,6 +33,10 @@ test -n "$id"
 cat > last-input.txt
 printf 'attempt\n' >> attempts.txt
 test "${TEST_FAIL_MODEL:-0}" != 1
+if [ "${TEST_BACKGROUND_HELPER:-0}" = 1 ]; then
+    sleep 3 </dev/null >/dev/null 2>&1 &
+    echo "$!" > background.pid
+fi
 printf '{"type":"result","is_error":false,"session_id":"%s","result":"Result for recipient"}\n' "$id"
 "#).unwrap();
         fs::set_permissions(fixture, fs::Permissions::from_mode(0o700)).unwrap();
@@ -125,6 +129,93 @@ fn status(o: Output, success_expected: bool) -> Value {
         String::from_utf8_lossy(&o.stderr)
     );
     serde_json::from_slice(&o.stdout).unwrap()
+}
+
+#[test]
+fn finished_engine_releases_lock_even_if_a_helper_inherits_it() {
+    let a = TestBot::new();
+    a.rule("signal", json!({"type":"event","prompt":"Work"}));
+    success(
+        a.wake("signal")
+            .args(["--event-id", "background-helper"])
+            .env("TEST_BACKGROUND_HELPER", "1")
+            .output()
+            .unwrap(),
+    );
+    assert!(a.bot.join("background.pid").is_file());
+    let message = status(
+        a.cmd()
+            .args([
+                "bot",
+                "chat",
+                "send",
+                "--prompt",
+                "Follow up",
+                "--json",
+                "--dir",
+            ])
+            .arg(&a.bot)
+            .output()
+            .unwrap(),
+        true,
+    );
+    assert_eq!(message["status"], "succeeded", "{message}");
+    assert_eq!(a.attempts(), 2);
+}
+
+#[test]
+fn relivers_original_scheduled_result_after_outbox_preparation_failure() {
+    let a = TestBot::new();
+    a.rule(
+        "periodic",
+        json!({
+            "type":"schedule","prompt":"Work",
+            "schedule":{"cron":"* * * * *","timezone":"UTC"},
+            "destination":{"type":"notification"},
+        }),
+    );
+    let outbox = a.bot.join("deliveries");
+    fs::write(&outbox, "unavailable outbox").unwrap();
+    success(
+        a.cmd()
+            .args(["bot", "scheduler", "tick", "--json", "--root"])
+            .arg(a.temp.path())
+            .output()
+            .unwrap(),
+    );
+    let runs = a.history();
+    assert_eq!(runs[0]["status"], "succeeded", "{runs:?}");
+    assert_eq!(runs[0]["delivery_status"], "failed", "{runs:?}");
+    let id = runs[0]["id"].as_str().unwrap();
+    assert_eq!(a.attempts(), 1);
+    assert_eq!(
+        a.deliveries()[0]["envelope"]["response"],
+        "Result for recipient"
+    );
+    assert!(
+        !a.automation("retry")
+            .args(["--run-id", id])
+            .output()
+            .unwrap()
+            .status
+            .success()
+    );
+
+    fs::remove_file(outbox).unwrap();
+    let delivery = status(
+        a.automation("retry-delivery")
+            .args(["--run-id", id, "--json"])
+            .output()
+            .unwrap(),
+        true,
+    );
+    assert_eq!(delivery["status"], "delivered");
+    assert_eq!(a.history()[0]["delivery_status"], "delivered");
+    assert_eq!(
+        a.deliveries()[0]["envelope"]["response"],
+        "Result for recipient"
+    );
+    assert_eq!(a.attempts(), 1);
 }
 
 #[test]
@@ -449,6 +540,11 @@ fn bridge_failure_never_relaunches_model_and_explicit_retry_uses_same_envelope()
     );
     assert_eq!(a.attempts(), 1);
     let id = run["id"].as_str().unwrap();
+    fs::write(
+        a.bot.join("runs").join(format!("{id}.delivery")),
+        "invalid recovery",
+    )
+    .unwrap();
     let failed_again = status(
         a.automation("retry-delivery")
             .args(["--run-id", id, "--json"])

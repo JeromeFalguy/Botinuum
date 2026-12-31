@@ -609,6 +609,59 @@ fn record_path(dir: &Path, id: Uuid) -> PathBuf {
     root(dir).join(format!("{id}.json"))
 }
 
+fn recovery_path(dir: &Path, id: Uuid) -> Result<PathBuf> {
+    Ok(super::launch::child_dir(dir, "runs")?.join(format!("{id}.delivery")))
+}
+
+fn pending_record(destination: &Destination, envelope: &Envelope) -> Result<DeliveryRecord> {
+    Ok(DeliveryRecord {
+        envelope: envelope.bounded(),
+        destination: destination.clone(),
+        report: DeliveryReport {
+            status: DeliveryStatus::Pending,
+            attempts: 0,
+            command: None,
+            error: None,
+            updated_at_unix: super::unix_time()?,
+        },
+    })
+}
+
+pub(super) fn save_recovery(
+    dir: &Path,
+    destination: &Destination,
+    envelope: &Envelope,
+) -> Result<()> {
+    super::put_json(
+        &recovery_path(dir, envelope.run_id)?,
+        &pending_record(destination, envelope)?,
+    )
+}
+
+pub(super) fn clear_recovery(dir: &Path, id: Uuid) -> Result<()> {
+    let path = recovery_path(dir, id)?;
+    match fs::remove_file(&path) {
+        Ok(()) => super::sync_dir(path.parent().ok_or("Journal parent absent.")?),
+        Err(e) if e.kind() == ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(e.into()),
+    }
+}
+
+pub(super) fn read_recovery(dir: &Path, id: Uuid) -> Result<Option<DeliveryRecord>> {
+    let path = recovery_path(dir, id)?;
+    match fs::symlink_metadata(&path) {
+        Ok(_) => {
+            let record: DeliveryRecord = read_bounded(&path)?;
+            if record.envelope.run_id != id {
+                return Err("Identifiant de récupération incohérent.".into());
+            }
+            Ok(Some(record))
+        }
+        Err(e) if e.kind() == ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(e.into()),
+    }
+}
+
 fn read_bounded<T: serde::de::DeserializeOwned>(path: &Path) -> Result<T> {
     if !fs::symlink_metadata(path)?.is_file() {
         return Err("Un résultat doit être un fichier ordinaire.".into());
@@ -656,25 +709,14 @@ pub(super) fn prepare_delivery(
     destination: &Destination,
     envelope: &Envelope,
 ) -> Result<()> {
-    let envelope = envelope.bounded();
+    let record = pending_record(destination, envelope)?;
     private_dir(&root(dir))?;
-    if let Some(existing) = read_record(dir, envelope.run_id)? {
-        if existing.envelope != envelope || &existing.destination != destination {
+    if let Some(existing) = read_record(dir, record.envelope.run_id)? {
+        if existing.envelope != record.envelope || &existing.destination != destination {
             return Err("Une autre livraison existe déjà pour ce réveil.".into());
         }
         return Ok(());
     }
-    let record = DeliveryRecord {
-        envelope,
-        destination: destination.clone(),
-        report: DeliveryReport {
-            status: DeliveryStatus::Pending,
-            attempts: 0,
-            command: None,
-            error: None,
-            updated_at_unix: super::unix_time()?,
-        },
-    };
     super::put_json(&record_path(dir, record.envelope.run_id), &record)
 }
 
@@ -799,31 +841,85 @@ pub(super) fn retry_delivery(
     attempt(dir, launch, record)
 }
 
-pub(super) fn list_deliveries(dir: &Path) -> Result<Vec<DeliveryRecord>> {
+fn read_outbox(dir: &Path, records: &mut Vec<DeliveryRecord>) -> Result<()> {
     match fs::symlink_metadata(root(dir)) {
         Ok(m) if m.is_dir() => {}
         Ok(_) => return Err("deliveries/ doit être un dossier ordinaire.".into()),
-        Err(e) if e.kind() == ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(e) if e.kind() == ErrorKind::NotFound => return Ok(()),
         Err(e) => return Err(e.into()),
     }
-    let mut records = Vec::new();
+    let mut error = None;
     for item in fs::read_dir(root(dir))? {
-        let item = item?;
-        if item
-            .path()
-            .extension()
-            .is_some_and(|extension| extension == "json")
-        {
+        let entry = (|| -> Result<Option<DeliveryRecord>> {
+            let path = item?.path();
+            if path.extension().is_none_or(|ext| ext != "json") {
+                return Ok(None);
+            }
             let id = Uuid::parse_str(
-                item.path()
-                    .file_stem()
+                path.file_stem()
                     .and_then(|s| s.to_str())
                     .ok_or("Nom de résultat invalide.")?,
             )?;
-            if let Some(record) = read_record(dir, id)? {
-                records.push(record);
+            read_record(dir, id)
+        })();
+        match entry {
+            Ok(Some(record)) => records.push(record),
+            Ok(None) => {}
+            Err(e) => {
+                error.get_or_insert(e);
             }
         }
+    }
+    error.map_or(Ok(()), Err)
+}
+
+pub(super) fn list_deliveries(dir: &Path) -> Result<Vec<DeliveryRecord>> {
+    let recoveries = fs::read_dir(super::launch::child_dir(dir, "runs")?)?
+        .filter_map(|entry| match entry {
+            Ok(entry) => entry
+                .path()
+                .extension()
+                .filter(|ext| *ext == "delivery")
+                .map(|_| Ok(entry.path())),
+            Err(error) => Some(Err(error)),
+        })
+        .collect::<std::io::Result<Vec<_>>>()?;
+    let mut records = Vec::new();
+    let mut error = read_outbox(dir, &mut records).err();
+    let outbox_error = error.as_ref().map(ToString::to_string);
+    for path in recoveries {
+        let Some(id) = path
+            .file_stem()
+            .and_then(|name| name.to_str())
+            .and_then(|name| Uuid::parse_str(name).ok())
+        else {
+            continue;
+        };
+        if records.iter().any(|r| r.envelope.run_id == id) {
+            continue;
+        }
+        match read_recovery(dir, id) {
+            Ok(Some(mut pending)) => {
+                if let Some(error) = &outbox_error {
+                    pending.report.status = DeliveryStatus::Failed;
+                    pending.report.error = Some(error.clone());
+                }
+                records.push(pending);
+            }
+            Ok(None) => {}
+            Err(e) => {
+                error.get_or_insert(e);
+            }
+        }
+    }
+    if let Some(error) = error {
+        if records.is_empty() {
+            return Err(error);
+        }
+        eprintln!(
+            "Livraisons partiellement disponibles : {}",
+            crate::visible(&error.to_string())
+        );
     }
     records.sort_by_key(|r| std::cmp::Reverse((r.envelope.completed_at_unix, r.envelope.run_id)));
     Ok(records)
@@ -922,6 +1018,32 @@ mod tests {
                 ..
             }
         ));
+    }
+
+    #[test]
+    fn invalid_outbox_entry_does_not_hide_valid_and_recoverable_deliveries() {
+        let temp = bot();
+        let dir = temp.path().join("bot");
+        let good = envelope();
+        let recovery = envelope();
+        prepare_delivery(&dir, &Destination::Notification, &good).unwrap();
+        fs::write(record_path(&dir, Uuid::new_v4()), "invalid outbox entry").unwrap();
+        assert_eq!(list_deliveries(&dir).unwrap()[0].envelope, good);
+        save_recovery(&dir, &Destination::Notification, &recovery).unwrap();
+        fs::write(
+            recovery_path(&dir, Uuid::new_v4()).unwrap(),
+            "invalid recovery",
+        )
+        .unwrap();
+
+        let records = list_deliveries(&dir).unwrap();
+        assert_eq!(records.len(), 2);
+        assert!(records.iter().any(|r| r.envelope == good));
+        assert!(
+            records
+                .iter()
+                .any(|r| r.envelope == recovery && r.report.status == DeliveryStatus::Failed)
+        );
     }
 
     #[test]

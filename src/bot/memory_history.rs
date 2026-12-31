@@ -449,6 +449,7 @@ pub(super) fn execute(command: MemoryCommand) -> Result<()> {
         | MemoryCommand::Restore { dir, .. }
         | MemoryCommand::Prune { dir, .. } => dir.canonicalize()?,
     };
+    let _queue = super::chat_queue::lock(&dir)?;
     let _lock = run_lock(&dir)?;
     let config = load_config(&dir)?;
     let work = if config.protect_control {

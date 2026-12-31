@@ -98,6 +98,8 @@ enum Command {
     #[command(hide = true)]
     AutomationCommandHelper,
     #[command(hide = true)]
+    NativePermissionHook,
+    #[command(hide = true)]
     McpProxy {
         #[arg(long)]
         dir: PathBuf,
@@ -237,6 +239,10 @@ fn run(cli: Cli) -> Result<()> {
     }
     if let Command::AutomationCommandHelper = &cli.command {
         return bot::automation_command_helper();
+    }
+    if let Command::NativePermissionHook = &cli.command {
+        bot::native_permissions::hook();
+        return Ok(());
     }
     if let Command::McpProxy { dir, name, expect } = &cli.command {
         return bot::mcp_proxy(dir, name, expect);
@@ -424,6 +430,7 @@ fn run(cli: Cli) -> Result<()> {
         | Command::TodoMcp { .. }
         | Command::McpProxy { .. }
         | Command::AutomationCommandHelper
+        | Command::NativePermissionHook
         | Command::Bot { .. } => {
             unreachable!()
         }
