@@ -1,7 +1,7 @@
 //! Operator commands and wake admission for the existing native bot launcher.
 use super::{
     BotConfig, Run, Wake,
-    automation_delivery::{self, DeliveryStatus, Destination, Envelope},
+    automation_delivery::{self, DeliveryReport, DeliveryStatus, Destination, Envelope},
     chat, launch, load_config, ops, put_json, read_json, run_lock, scheduler, try_run_lock, wake,
     wake_locked, work_and_db,
 };
@@ -370,11 +370,23 @@ pub(super) fn scheduled_wake(
     let Some(lock) = try_run_lock(&dir)? else {
         return Ok(ScheduledOutcome::Busy);
     };
-    let config = load_config(&dir)?;
+    let result = scheduled_wake_locked(&dir, db, trigger, at, &lock);
+    chat::drain_and_unlock(&dir, lock)?;
+    result
+}
+
+fn scheduled_wake_locked(
+    dir: &Path,
+    db: Option<&Path>,
+    trigger: &str,
+    at: u64,
+    lock: &File,
+) -> Result<ScheduledOutcome> {
+    let config = load_config(dir)?;
     // An already journaled slot is never automatically repeated, even after a
     // crash or failed model. A retry is a separate explicit owner operation.
     let journaled = || -> Result<bool> {
-        Ok(ops::history(&dir)?
+        Ok(ops::history(dir)?
             .iter()
             .any(|r| r.trigger_name.as_deref() == Some(trigger) && r.scheduled_at_unix == Some(at)))
     };
@@ -382,8 +394,8 @@ pub(super) fn scheduled_wake(
         return Ok(ScheduledOutcome::Finished);
     }
     if !config.triggers.contains_key(trigger)
-        || ops::is_paused(&dir, &config, trigger)?
-        || !scheduler::is_pending(&dir, trigger, at)?
+        || ops::is_paused(dir, &config, trigger)?
+        || !scheduler::is_pending(dir, trigger, at)?
     {
         return Ok(ScheduledOutcome::Paused);
     }
@@ -398,16 +410,14 @@ pub(super) fn scheduled_wake(
         automatic: true,
         ignore_precheck: false,
     };
-    let result = wake_locked(&dir, db, Wake::Configured(req), "main", None, &lock);
-    let consumed = journaled();
-    chat::drain_and_unlock(&dir, lock)?;
-    if consumed? {
+    let result = wake_locked(dir, db, Wake::Configured(req), "main", None, lock);
+    if journaled()? {
         return Ok(ScheduledOutcome::Finished);
     }
-    let cfg = load_config(&dir)?;
+    let cfg = load_config(dir)?;
     if !cfg.triggers.contains_key(trigger)
-        || ops::is_paused(&dir, &cfg, trigger)?
-        || !scheduler::is_pending(&dir, trigger, at)?
+        || ops::is_paused(dir, &cfg, trigger)?
+        || !scheduler::is_pending(dir, trigger, at)?
     {
         return Ok(ScheduledOutcome::Paused);
     }
@@ -418,7 +428,13 @@ pub(super) fn scheduled_wake(
 fn retry(dir: &Path, db: Option<&Path>, id: Uuid, as_json: bool) -> Result<()> {
     let dir = dir.canonicalize()?;
     let lock = run_lock(&dir)?;
-    let runs = ops::history(&dir)?;
+    let result = retry_locked(&dir, db, id, as_json, &lock);
+    chat::drain_and_unlock(&dir, lock)?;
+    result
+}
+
+fn retry_locked(dir: &Path, db: Option<&Path>, id: Uuid, as_json: bool, lock: &File) -> Result<()> {
+    let runs = ops::history(dir)?;
     let previous = runs.iter().find(|r| r.id == id).ok_or("Réveil inconnu.")?;
     if !matches!(
         previous.status.as_str(),
@@ -432,10 +448,12 @@ fn retry(dir: &Path, db: Option<&Path>, id: Uuid, as_json: bool) -> Result<()> {
     if runs.iter().any(|r| r.retry_of == Some(id)) {
         return Err("Ce réveil a déjà été relancé ; consulte son nouveau journal.".into());
     }
-    if automation_delivery::read_report(&dir, id)?.is_some() {
+    if automation_delivery::read_recovery(dir, id)?.is_some()
+        || automation_delivery::read_report(dir, id)?.is_some()
+    {
         return Err("Le moteur a déjà fourni un résultat ; relance seulement sa livraison.".into());
     }
-    let input = read_input(&dir, previous)?;
+    let input = read_input(dir, previous)?;
     if let Some(db) = db {
         if std::path::absolute(db)? != input.db {
             return Err("La relance doit utiliser la base todo originale.".into());
@@ -452,16 +470,15 @@ fn retry(dir: &Path, db: Option<&Path>, id: Uuid, as_json: bool) -> Result<()> {
         automatic: false,
         ignore_precheck: false,
     };
-    let result = wake_locked(
-        &dir,
+    wake_locked(
+        dir,
         Some(&input.db),
         Wake::Configured(req),
         "main",
         Some(as_json),
-        &lock,
-    );
-    chat::drain_and_unlock(&dir, lock)?;
-    result.map(|_| ())
+        lock,
+    )
+    .map(|_| ())
 }
 
 pub(super) fn deliver_result(
@@ -487,12 +504,42 @@ pub(super) fn deliver_result(
 fn retry_delivery(dir: &Path, db: Option<&Path>, id: Uuid, as_json: bool) -> Result<()> {
     let dir = dir.canonicalize()?;
     let lock = run_lock(&dir)?;
-    let config = load_config(&dir)?;
-    let delivery = automation_delivery::read_record(&dir, id)?.ok_or("Livraison inconnue.")?;
+    let result = retry_delivery_locked(&dir, db, id, &lock);
+    chat::drain_and_unlock(&dir, lock)?;
+    let report = result?;
+    if as_json {
+        println!("{}", serde_json::to_string(&report)?);
+    } else {
+        println!("Livraison {id} : {:?}.", report.status);
+    }
+    if report.status != DeliveryStatus::Delivered {
+        return Err("La livraison n’a pas abouti ; le résultat est conservé.".into());
+    }
+    Ok(())
+}
+
+fn retry_delivery_locked(
+    dir: &Path,
+    db: Option<&Path>,
+    id: Uuid,
+    lock: &File,
+) -> Result<DeliveryReport> {
+    let config = load_config(dir)?;
+    let (delivery, needs_preparation) = match automation_delivery::read_record(dir, id) {
+        Ok(Some(delivery)) => (delivery, false),
+        primary => match automation_delivery::read_recovery(dir, id)? {
+            Some(recovery) => (recovery, true),
+            None => {
+                return Err(primary
+                    .err()
+                    .unwrap_or_else(|| "Livraison inconnue.".into()));
+            }
+        },
+    };
     if delivery.envelope.bot_id != config.id {
         return Err("La livraison appartient à un autre bot.".into());
     }
-    let mut previous = ops::history(&dir)?
+    let mut previous = ops::history(dir)?
         .into_iter()
         .find(|r| r.id == id)
         .ok_or("Journal de réveil introuvable.")?;
@@ -501,6 +548,15 @@ fn retry_delivery(dir: &Path, db: Option<&Path>, id: Uuid, as_json: bool) -> Res
         || previous.thread != delivery.envelope.source_thread
     {
         return Err("Le résultat ne correspond pas au journal d’un tour achevé.".into());
+    }
+    if needs_preparation {
+        automation_delivery::prepare_delivery(dir, &delivery.destination, &delivery.envelope)?;
+        if let Err(e) = automation_delivery::clear_recovery(dir, id) {
+            eprintln!(
+                "Journal de récupération : {}",
+                crate::visible(&e.to_string())
+            );
+        }
     }
     if previous.status == "running" {
         // The envelope can only be prepared after the engine returns a
@@ -517,13 +573,13 @@ fn retry_delivery(dir: &Path, db: Option<&Path>, id: Uuid, as_json: bool) -> Res
     if delivery.report.status == DeliveryStatus::Delivered {
         return Err("Ce résultat a déjà été livré.".into());
     }
-    let (work, _) = work_and_db(&dir, &config, db)?;
+    let (work, _) = work_and_db(dir, &config, db)?;
     let launch = if matches!(delivery.destination, Destination::External { .. }) {
-        Some(launch::Launch::prepare(&dir, work, &config, false)?.hold_lock(&lock)?)
+        Some(launch::Launch::prepare(dir, work, &config, false)?.hold_lock(lock)?)
     } else {
         None
     };
-    let result = automation_delivery::retry_delivery(&dir, launch.as_ref(), id);
+    let result = automation_delivery::retry_delivery(dir, launch.as_ref(), id);
     // Keep the summary consistent with the separate authoritative outbox.
     previous.delivery_error = match &result {
         Ok(report) if report.status == DeliveryStatus::Delivered => None,
@@ -541,23 +597,12 @@ fn retry_delivery(dir: &Path, db: Option<&Path>, id: Uuid, as_json: bool) -> Res
     if let Ok(report) = &result {
         ops::apply_delivery_status(&mut previous, report);
     }
-    let journal_update = put_json(
+    put_json(
         &dir.join("runs")
             .join(format!("{}-{}.json", previous.started_at_unix, id)),
         &previous,
-    );
-    chat::drain_and_unlock(&dir, lock)?;
-    journal_update?;
-    let report = result?;
-    if as_json {
-        println!("{}", serde_json::to_string(&report)?);
-    } else {
-        println!("Livraison {id} : {:?}.", report.status);
-    }
-    if report.status != DeliveryStatus::Delivered {
-        return Err("La livraison n’a pas abouti ; le résultat est conservé.".into());
-    }
-    Ok(())
+    )?;
+    result
 }
 
 fn show_deliveries(records: &[automation_delivery::DeliveryRecord], as_json: bool) -> Result<()> {

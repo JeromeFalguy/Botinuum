@@ -156,7 +156,9 @@ def main():
                     "DISABLE_TELEMETRY": "1", "CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC": "1",
                     "DISABLE_AUTOUPDATER": "1", "ENABLE_TOOL_SEARCH": "false",
                     "NO_PROXY": "localhost,127.0.0.1", "no_proxy": "localhost,127.0.0.1"}
-                (cfg / "settings.json").write_text(json.dumps({"env": settings_env}), encoding="utf-8")
+                (cfg / "settings.json").write_text(json.dumps({
+                    "env": settings_env, "permissions": {"defaultMode": "default"},
+                }), encoding="utf-8")
                 projects = {str(path): {"hasTrustDialogAccepted": True, "allowedTools": [],
                                         "hasCompletedProjectOnboarding": True}
                             for path in (work, task_path)}

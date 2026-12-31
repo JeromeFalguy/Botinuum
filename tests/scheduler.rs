@@ -181,12 +181,47 @@ fn stale_pending_for_recorded_occurrence_is_never_replayed_even_after_failure() 
     // later than now and recreate only the crash window under test.
     state["triggers"]["periodic"]["checked_at_unix"] = json!(minute() + 3600);
     write(&path, &state);
+    let lock = fs::File::options()
+        .read(true)
+        .write(true)
+        .open(bot.join(".run.lock"))
+        .unwrap();
+    lock.lock_exclusive().unwrap();
+    let queued: Value = serde_json::from_str(&success(
+        host.command()
+            .args([
+                "bot",
+                "chat",
+                "send",
+                "--prompt",
+                "Message en attente",
+                "--json",
+                "--dir",
+            ])
+            .arg(&bot)
+            .output()
+            .unwrap(),
+    ))
+    .unwrap();
+    assert_eq!(queued["status"], "queued");
+    drop(lock);
     success(host.tick().output().unwrap());
-    assert_eq!(history(&bot).len(), 1);
+    let runs = history(&bot);
+    assert_eq!(runs.len(), 2);
+    assert_eq!(
+        runs.iter()
+            .filter(|run| run["trigger_name"] == "periodic")
+            .count(),
+        1
+    );
+    assert!(
+        runs.iter()
+            .any(|run| run["trigger"] == "manual" && run["status"] == "succeeded")
+    );
     assert!(read(&path)["triggers"]["periodic"]["pending_at_unix"].is_null());
     assert_eq!(
         fs::read_to_string(bot.join("attempts.txt")).unwrap(),
-        "attempt\n"
+        "attempt\nattempt\n"
     );
 }
 

@@ -61,7 +61,8 @@ def descendant_holds_lock(pid, expected):
     return False
 
 
-def wait_for_native_turn(binary, bot, env, prompt, response, requests, ready_marker=b"gpt-5.3-codex default"):
+def wait_for_native_turn(binary, bot, env, prompt, response, requests,
+                         ready_marker=b"gpt-5.3-codex default", check_permission=False):
     """Use a genuine controlling terminal; do not mock Codex or its stdin."""
     pid, fd = pty.fork()
     if pid == 0:
@@ -69,10 +70,19 @@ def wait_for_native_turn(binary, bot, env, prompt, response, requests, ready_mar
     screen = bytearray()
     before = len(requests)
     phase = "loading"
+    reviewed_hooks = False
+    decided_permission = False
     typed_offset = 0
     last_output = time.monotonic()
     exit_status = None
     deadline = time.monotonic() + 60
+
+    def native_permissions():
+        rows = json.loads(subprocess.check_output(
+            [binary, "bot", "decisions", "--dir", bot], env=env, timeout=5,
+        ))
+        return rows[0]["native_permissions"]
+
     try:
         fcntl.ioctl(fd, termios.TIOCSWINSZ, struct.pack("HHHH", 35, 120, 0, 0))
         while time.monotonic() < deadline:
@@ -96,6 +106,12 @@ def wait_for_native_turn(binary, bot, env, prompt, response, requests, ready_mar
                     os.write(fd, b"\x1b[?0u")
             plain = CSI.sub(b"", screen)
             quiet = time.monotonic() - last_output >= 0.4
+            if phase == "loading" and not reviewed_hooks and b"Hooks need review" in plain and quiet:
+                # This disposable profile contains only the Botinuum observer.
+                # Exercise the native trust prompt before using those hooks.
+                os.write(fd, b"\x1b[B\r")
+                reviewed_hooks = True
+                continue
             # Codex renders a provisional blank composer during "Resuming
             # session…"; Enter during that phase may be buffered or lost. The
             # configured model/reasoning footer appears only after the actual
@@ -114,8 +130,16 @@ def wait_for_native_turn(binary, bot, env, prompt, response, requests, ready_mar
                 assert len(requests) == before, "A draft without Enter was unexpectedly sent"
                 os.write(fd, b"\r")
                 phase = "submitted"
+            elif (phase == "submitted" and check_permission and not decided_permission
+                  and b"Wouldyouliketorunthefollowingcommand?" in b"".join(plain.split()) and quiet):
+                permissions = native_permissions()
+                assert permissions == [{"agent": "codex", "thread": "main", "tool": "Bash"}], permissions
+                os.write(fd, b"y")
+                decided_permission = True
             elif (phase == "submitted" and response.encode() in plain and quiet):
-                assert len(requests) == before + 1, "Expected one completed model request"
+                if check_permission:
+                    assert decided_permission and not native_permissions()
+                assert len(requests) == before + (2 if check_permission else 1)
                 typed_offset = len(screen)
                 os.write(fd, b"/exit")
                 phase = "exit_typed"
@@ -138,7 +162,7 @@ def wait_for_native_turn(binary, bot, env, prompt, response, requests, ready_mar
         transcript = CSI.sub(b"", screen).decode(errors="replace")[-4000:]
         assert phase == "exiting" and exit_status is not None, (phase, len(requests) - before, transcript)
         assert os.waitstatus_to_exitcode(exit_status) == 0, transcript
-        assert len(requests) == before + 1, (len(requests), before, transcript)
+        assert len(requests) == before + (2 if check_permission else 1), (len(requests), before, transcript)
     finally:
         if exit_status is None:
             try:
@@ -179,7 +203,12 @@ trust_level = "trusted"
         **json.loads((bot / "bot.json").read_text()),
         "systemPromptMode": "replace",
         "codexNetworkAccess": False,
-        "triggers": {"signal": {"type": "event", "prompt": "WAKE_FINAL"}},
+        "triggers": {
+            "signal": {"type": "event", "prompt": "WAKE_FINAL"},
+            "periodic": {"type": "schedule", "prompt": "WAKE_SECOND",
+                         "schedule": {"cron": "* * * * *", "timezone": "UTC"},
+                         "thread": {"type": "main"}},
+        },
     }), encoding="utf-8")
     add_bot_tools(bot, binary, env)
     original_agents = (bot / "AGENTS.md").read_text() + "\nROOT_AGENTS_ORIGINAL\n"
@@ -203,8 +232,15 @@ trust_level = "trusted"
     state_id()
     model_settings("gpt-5.2-codex", "high")
     (bot / "SOUL.md").write_text("MISSION_WAKE", encoding="utf-8")
-    subprocess.run([binary, "bot", "run", "--dir", bot, "--prompt", "WAKE_SECOND"],
-                   env=env, check=True, timeout=30)
+    tick = subprocess.check_output([binary, "bot", "scheduler", "tick", "--root", root, "--json"],
+                                   env=env, timeout=30)
+    events = json.loads(tick)[0]["events"]
+    assert len(events) == 1 and events[0]["status"] == "finished", events
+    runs = [json.loads(path.read_text()) for path in (bot / "runs").glob("*.json")]
+    scheduled = [run for run in runs if run.get("trigger_name") == "periodic"]
+    assert len(scheduled) == 1 and scheduled[0]["status"] == "succeeded", scheduled
+    assert scheduled[0]["session_id"] == session_ids[0], scheduled
+    assert scheduled[0]["scheduled_at_unix"] == events[0]["scheduled_at_unix"], scheduled
     state_id()
     model_settings("gpt-5.3-codex", "medium")
     (bot / "SOUL.md").write_text("MISSION_NATIVE_NEXT", encoding="utf-8")
@@ -371,6 +407,12 @@ trust_level = "trusted"
     assert git("rev-parse", "HEAD") == head and not git("status", "--short")
     print("Code task: real protected Codex app-server delegated worktree and exact task continuation.")
 
+    probe["permission"] = True
+    wait_for_native_turn(binary, bot, env, "NATIVE-PERMISSION-SENTINEL",
+                         "LOCAL-PERMISSION-ANSWER", requests, b"gpt-5.2-codex low", check_permission=True)
+    probe.clear()
+    print("Codex: real terminal permission appeared in the inbox and cleared after the native decision.")
+
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
@@ -400,7 +442,22 @@ def main():
             # The pinned upstream Responses protocol uses tool_search_call
             # and namespaced function_call, not flat mcp__server__tool names.
             # See rust-v0.149.0 core/tests/common/responses.rs.
-            if probe:
+            if probe.get("permission"):
+                call_id = "call-native-permission"
+                if probe.get("requested"):
+                    outputs = [entry for entry in requests[-1]["input"]
+                               if entry.get("type") == "function_call_output" and entry.get("call_id") == call_id]
+                    assert len(outputs) == 1 and "NATIVE_PERMISSION_OK" in json.dumps(outputs[0]), outputs
+                    item["content"][0]["text"] = "LOCAL-PERMISSION-ANSWER"
+                else:
+                    item = {
+                        "type": "function_call", "call_id": call_id, "name": "exec_command",
+                        "arguments": json.dumps({"cmd": "printf NATIVE_PERMISSION_OK",
+                                                 "sandbox_permissions": "require_escalated",
+                                                 "justification": "Authorship of a harmless local approval fixture"}),
+                    }
+                    probe["requested"] = True
+            elif probe:
                 namespace = f"mcp__{probe['server']}"
                 call_id = f"call-{probe['key']}"
                 search_id = f"search-{probe['key']}"

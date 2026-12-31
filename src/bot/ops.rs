@@ -301,8 +301,11 @@ pub(super) fn refresh_delivery(dir: &Path, run: &mut Run) -> Result<()> {
     // Limit outbox read to the journal row being displayed, rather than
     // opening all historical responses at every status/history operation.
     if run.trigger_name.is_some() {
-        if let Some(report) = automation_delivery::read_report(dir, run.id)? {
-            apply_delivery_status(run, &report);
+        match automation_delivery::read_report(dir, run.id) {
+            Ok(Some(report)) => apply_delivery_status(run, &report),
+            Ok(None) => {}
+            Err(_) if automation_delivery::read_recovery(dir, run.id)?.is_some() => {}
+            Err(error) => return Err(error),
         }
     }
     Ok(())

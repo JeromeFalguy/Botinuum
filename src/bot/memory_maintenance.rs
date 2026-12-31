@@ -300,14 +300,15 @@ pub(super) fn execute_to(command: MaintenanceCommand, out: &mut dyn std::io::Wri
         | MaintenanceCommand::Reject { dir, .. }
         | MaintenanceCommand::Prune { dir, .. } => dir.canonicalize()?,
     };
-    let lock = run_lock(&dir)?;
+    let _queue = super::chat_queue::lock(&dir)?;
+    let _lock = run_lock(&dir)?;
     let config = load_config(&dir)?;
     let work = if config.protect_control {
         launch::child_dir(&dir, "work")?
     } else {
         dir.clone()
     };
-    let result = match command {
+    match command {
         MaintenanceCommand::Enable { cron, .. } => enable(&dir, &cron),
         MaintenanceCommand::List { .. } => {
             let current = memory_history::read_memory(&work)?;
@@ -417,9 +418,7 @@ pub(super) fn execute_to(command: MaintenanceCommand, out: &mut dyn std::io::Wri
             writeln!(out, "Proposition {id} rejetée.")?;
             Ok(())
         }
-    };
-    drop(lock); // Review does not launch a queued conversation.
-    result
+    }
 }
 
 pub(super) fn generate(

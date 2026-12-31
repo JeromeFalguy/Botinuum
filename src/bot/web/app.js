@@ -167,7 +167,8 @@ function taskCount() {
       n +
       array(r.questions).length +
       array(r.automation_proposals).length +
-      array(r.memory_proposals).length,
+      array(r.memory_proposals).length +
+      array(r.native_permissions).length,
     0,
   );
 }
@@ -1061,6 +1062,21 @@ function decisionLine(bot, row, type) {
   n.append(actions);
   return n;
 }
+function nativePermissionLine(bot, row) {
+  const engine = row.agent === "codex" ? "Codex" : "Claude Code";
+  const thread = row.thread || "main";
+  return add(
+    el("article", "decision card"),
+    el("span", "badge info", `${bot} · Autorisation native`),
+    el("h3", null, row.tool),
+    info(`${engine} · Fil ${thread}`),
+    el("p", null, "Autorisez ou refusez dans le terminal natif ouvert."),
+    add(
+      el("div", "actions"),
+      button("Voir le fil", "secondary", go({ view: "bot", id: bot, thread })),
+    ),
+  );
+}
 async function previewDecision(bot, row, type) {
   const f = el("div", "modal-form", "Chargement…");
   openModal("Examiner la décision", f);
@@ -1092,14 +1108,13 @@ async function previewDecision(bot, row, type) {
         ),
       );
     } else {
+      const before = p.before === null ? "Fichier absent" : p.before;
       add(
         form,
-        el("h3", null, "Modifications proposées"),
-        el(
-          "p",
-          "message-body",
-          p.diff || jsonText({ before: p.before, after: p.after }),
-        ),
+        el("h3", null, "Version de départ"),
+        el("pre", "message-body", before),
+        el("h3", null, "Mémoire proposée"),
+        el("pre", "message-body", p.after),
       );
       if (p.stale)
         form.append(
@@ -1185,11 +1200,13 @@ async function decisionsView() {
       rows.push(decisionLine(r.bot, row, "automation"));
     for (const row of array(r.memory_proposals))
       rows.push(decisionLine(r.bot, row, "memory"));
+    for (const row of array(r.native_permissions))
+      rows.push(nativePermissionLine(r.bot, row));
   }
   n.append(
     rows.length
       ? add(el("div", "grid-cards section"), ...rows)
-      : empty("Aucune décision persistante en attente."),
+      : empty("Aucune décision en attente."),
   );
   for (const row of decisionRows.filter((r) => r.error)) {
     n.append(el("p", "notice error", `${row.bot} : ${row.error}`));
@@ -1220,7 +1237,7 @@ async function decisionsView() {
         el("section", "card section"),
         el("h2", null, "Terminaux natifs actifs"),
         info(
-          "L’état d’une permission interactive n’est pas connu ici. Retrouvez le terminal natif pour la traiter.",
+          "Les demandes d’autorisation signalées par le moteur apparaissent dans cette boîte.",
         ),
         add(el("div", "list"), ...terminalRows),
       ),

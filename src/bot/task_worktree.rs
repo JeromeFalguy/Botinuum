@@ -875,12 +875,12 @@ pub(super) fn execute(command: WorktreeCommand, db: Option<&Path>) -> Result<()>
         } => {
             let dir = dir.canonicalize()?;
             let lock = run_lock(&dir)?;
-            let config = load_config(&dir)?;
-            let (work, db) = work_and_db(&dir, &config, db)?;
-            if let Some(prompt) = &prompt {
-                validate_prompt(prompt)?;
-            }
             let result = (|| -> Result<()> {
+                let config = load_config(&dir)?;
+                let (work, db) = work_and_db(&dir, &config, db)?;
+                if let Some(prompt) = &prompt {
+                    validate_prompt(prompt)?;
+                }
                 let launch =
                     launch::Launch::prepare(&dir, work, &config, false)?.hold_lock(&lock)?;
                 let binding = prepare_inner(&dir, &config, &db, item, &repo, Some(&launch))?;

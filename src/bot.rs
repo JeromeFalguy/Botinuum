@@ -12,6 +12,7 @@ mod group;
 mod launch;
 mod memory_history;
 mod memory_maintenance;
+pub(crate) mod native_permissions;
 mod ops;
 mod orca_import;
 pub(crate) mod organization;
@@ -672,15 +673,14 @@ fn create_layout(
 fn login(dir: &Path) -> Result<()> {
     let dir = dir.canonicalize()?;
     let lock = run_lock(&dir)?;
-    let config = load_config(&dir)?;
-    if config.profile != Profile::Dedicated {
-        return Err("Le profil partagé réutilise la connexion habituelle du moteur.".into());
-    }
-    let result = login_locked(&dir, &config, &lock);
+    let result = load_config(&dir).and_then(|config| login_locked(&dir, &config, &lock));
     chat::drain_and_unlock(&dir, lock)?;
     result
 }
 fn login_locked(dir: &Path, config: &BotConfig, lock: &File) -> Result<()> {
+    if config.profile != Profile::Dedicated {
+        return Err("Le profil partagé réutilise la connexion habituelle du moteur.".into());
+    }
     load_session(dir, config)?;
     let work = if config.protect_control {
         launch::child_dir(dir, "work")?
@@ -723,7 +723,7 @@ fn try_run_lock(dir: &Path) -> Result<Option<File>> {
     let lock = options.open(path)?;
     match FileExt::try_lock_exclusive(&lock) {
         Ok(()) => Ok(Some(lock)),
-        Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => Ok(None),
+        Err(e) if e.raw_os_error() == fs2::lock_contended_error().raw_os_error() => Ok(None),
         Err(e) => Err(format!("Verrou d’exécution inaccessible : {e}.").into()),
     }
 }
@@ -764,30 +764,28 @@ fn reset_session(dir: &Path, expect: Uuid, thread: &str, db: Option<&Path>) -> R
     Ok(())
 }
 
-fn version_ok(text: &str) -> bool {
+fn claude_version(text: &str) -> Option<(u32, u32, u32)> {
     let mut parts = text
         .split_whitespace()
         .next()
         .unwrap_or("")
         .trim_start_matches('v')
         .split('.');
-    let parsed = (
-        parts.next().and_then(|v| v.parse().ok()),
-        parts.next().and_then(|v| v.parse().ok()),
-        parts.next().and_then(|v| v.parse().ok()),
-    );
-    matches!(parsed,(Some(a),Some(b),Some(c)) if (a,b,c)>=MIN_CLAUDE)
+    Some((
+        parts.next()?.parse().ok()?,
+        parts.next()?.parse().ok()?,
+        parts.next()?.parse().ok()?,
+    ))
 }
-fn check_claude(launch: &launch::Launch) -> Result<()> {
+fn check_claude(launch: &launch::Launch) -> Result<(u32, u32, u32)> {
     let output = launch
         .command("claude")
         .arg("--version")
         .output()
         .map_err(|e| format!("Claude Code est indisponible : {e}"))?;
-    if !output.status.success() || !version_ok(&String::from_utf8_lossy(&output.stdout)) {
-        return Err("Claude Code 2.1.257 ou plus récent est nécessaire pour actualiser le prompt lors d’une reprise.".into());
-    }
-    Ok(())
+    claude_version(&String::from_utf8_lossy(&output.stdout))
+        .filter(|version| output.status.success() && *version >= MIN_CLAUDE)
+        .ok_or_else(|| "Claude Code 2.1.257 ou plus récent est nécessaire pour actualiser le prompt lors d’une reprise.".into())
 }
 fn preamble_text(dir: &Path, work: &Path, db: &Path, id: &str) -> Result<String> {
     let soul = read_text(&dir.join("SOUL.md"))?;
@@ -1164,8 +1162,7 @@ fn wake_locked(
     };
     run.finished_at_unix = Some(unix_time()?);
     run.status = status.into();
-    // Model and delivery have distinct failure domains. Record the prepared
-    // envelope before final success, then deliver only after success is durable.
+    // Keep the result with the execution journal until the outbox has it.
     let delivery = if let (Some(destination), Ok(Some(answer))) =
         (spec.and_then(|t| t.destination.as_ref()), &result)
     {
@@ -1177,15 +1174,23 @@ fn wake_locked(
             completed_at_unix: run.finished_at_unix.unwrap(),
             response: answer.clone(),
         };
+        automation_delivery::save_recovery(dir, destination, &envelope)?;
         match automation_delivery::prepare_delivery(dir, destination, &envelope) {
             Ok(()) => {
+                if let Err(e) = automation_delivery::clear_recovery(dir, run.id) {
+                    eprintln!(
+                        "Journal de récupération : {}",
+                        crate::visible(&e.to_string())
+                    );
+                }
                 run.delivery_status = Some(automation_delivery::DeliveryStatus::Pending);
                 Some((destination, envelope))
             }
             Err(e) => {
                 let detail = format!(
-                    "Résultat du moteur obtenu ; préparation de livraison impossible : {e}"
+                    "Résultat conservé dans le journal ; relance sa livraison après correction : {e}"
                 );
+                run.delivery_status = Some(automation_delivery::DeliveryStatus::Failed);
                 run.delivery_error = Some(detail.chars().take(1024).collect());
                 eprintln!("{}", crate::visible(&detail));
                 None
@@ -1246,14 +1251,15 @@ fn run_claude(
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
+    let settings = claude_interactive::settings_path(dir, config)?;
     let _launch_files = claude_interactive::configure(
         &mut cmd,
         dir,
         launch,
         db,
         config,
-        session.session_id,
-        state_path,
+        (state_path, session.session_id),
+        settings.as_deref(),
     )?;
     // Reserve identity before starting the process. A failure never silently forks the conversation.
     if !resume {

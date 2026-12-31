@@ -429,17 +429,27 @@ pub(super) fn open_locked(dir: &Path, db: Option<&Path>, thread: &str, lock: &Fi
     let result = launch::Launch::prepare(dir, work.clone(), &config, false)
         .and_then(|launch| launch.with_code_workspace(code_workspace))
         .and_then(|launch| launch.hold_lock(lock))
-        .and_then(|launch| match config.agent {
-            Agent::Claude => claude_interactive::interactive(
-                dir,
-                &launch,
-                &db,
-                &config,
-                &state_path,
-                &mut session,
-            ),
-            Agent::Codex => {
-                codex::interactive(dir, &launch, &db, &config, &state_path, &mut session)
+        .and_then(|launch| {
+            let observation = super::native_permissions::Observation::start(&work, run.id)?;
+            match config.agent {
+                Agent::Claude => claude_interactive::interactive(
+                    dir,
+                    &launch,
+                    &db,
+                    &config,
+                    &state_path,
+                    &mut session,
+                    &observation,
+                ),
+                Agent::Codex => codex::interactive(
+                    dir,
+                    &launch,
+                    &db,
+                    &config,
+                    &state_path,
+                    &mut session,
+                    &observation,
+                ),
             }
         });
     if let Err(error) = super::memory_history::capture(dir, &work, Some(run.id), "after-chat") {
@@ -481,6 +491,10 @@ pub(super) fn drain_and_unlock(dir: &Path, run_lock: File) -> Result<()> {
             promoted_worktrees = true;
         }
         let Some(pending) = chat_queue::next(dir)? else {
+            // A completed engine can leave a background helper holding a
+            // duplicate descriptor. Release their shared lock explicitly on
+            // normal completion; on a crash the engine retains the lock.
+            fs2::FileExt::unlock(&run_lock)?;
             drop(run_lock);
             drop(queue_lock);
             return Ok(());

@@ -15,8 +15,8 @@ pub(super) fn configure(
     launch: &Launch,
     db: &Path,
     config: &BotConfig,
-    id: Uuid,
-    state_path: &Path,
+    (state_path, id): (&Path, Uuid),
+    settings: Option<&Path>,
 ) -> Result<(TempPath, NamedTempFile)> {
     let resume = state_path.is_file();
     let instructions = preamble(dir, &launch.work, db, config, state_path)?;
@@ -49,15 +49,9 @@ pub(super) fn configure(
     }
     if config.protect_control {
         cmd.args(["--setting-sources", "user"]);
-        let settings = dir.join("claude-settings.json");
-        match fs::symlink_metadata(&settings) {
-            Ok(metadata) if metadata.is_file() => {
-                cmd.arg("--settings").arg(settings);
-            }
-            Ok(_) => return Err("claude-settings.json doit être un fichier ordinaire.".into()),
-            Err(error) if error.kind() == ErrorKind::NotFound => {}
-            Err(error) => return Err(error.into()),
-        }
+    }
+    if let Some(settings) = settings {
+        cmd.arg("--settings").arg(settings);
     }
     cmd.arg("--mcp-config")
         .arg(std::path::absolute(mcp_config.path())?)
@@ -72,6 +66,19 @@ pub(super) fn configure(
     Ok((instructions, mcp_config))
 }
 
+pub(super) fn settings_path(dir: &Path, config: &BotConfig) -> Result<Option<std::path::PathBuf>> {
+    if !config.protect_control {
+        return Ok(None);
+    }
+    let path = dir.join("claude-settings.json");
+    match fs::symlink_metadata(&path) {
+        Ok(metadata) if metadata.is_file() => Ok(Some(path)),
+        Ok(_) => Err("claude-settings.json doit être un fichier ordinaire.".into()),
+        Err(error) if error.kind() == ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(error.into()),
+    }
+}
+
 /// Run the native terminal UI, not a headless turn. In particular the terminal
 /// belongs to the engine, which presents its own permission and interrupt UI.
 pub(super) fn interactive(
@@ -81,8 +88,9 @@ pub(super) fn interactive(
     config: &BotConfig,
     state_path: &Path,
     session: &mut Option<Session>,
+    observation: &super::native_permissions::Observation,
 ) -> Result<()> {
-    check_claude(launch)?;
+    let version = check_claude(launch)?;
     let resume = session.is_some();
     let next = Session {
         bot_id: config.id.clone(),
@@ -98,16 +106,22 @@ pub(super) fn interactive(
     // interactive permission handling run. Botinuum owns the session lifecycle
     // and exclusive run lock, so never detach to a separate supervisor.
     cmd.env("CLAUDE_CODE_DISABLE_AGENT_VIEW", "1")
-        .env("CLAUDE_CODE_DISABLE_BG_EXIT_HANDOFF", "1")
-        .args(["--permission-mode", "default"]);
+        .env("CLAUDE_CODE_DISABLE_BG_EXIT_HANDOFF", "1");
+    let mut settings = match settings_path(dir, config)? {
+        Some(path) => read_json(&path)?,
+        None => serde_json::json!({}),
+    };
+    observation.claude_settings(&mut cmd, &mut settings, version)?;
+    let mut settings_file = NamedTempFile::new_in(dir)?;
+    serde_json::to_writer(settings_file.as_file_mut(), &settings)?;
     let _launch_files = configure(
         &mut cmd,
         dir,
         launch,
         db,
         config,
-        next.session_id,
-        state_path,
+        (state_path, next.session_id),
+        Some(settings_file.path()),
     )?;
     // Reserve the identity before starting the process, just as a wake does.
     // Once the engine starts, never silently switch the user's conversation.

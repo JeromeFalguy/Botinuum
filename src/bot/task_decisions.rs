@@ -510,7 +510,7 @@ pub(super) fn decision_rows(dirs: Vec<PathBuf>, db: Option<&Path>) -> Result<Val
                 return Ok(None);
             }
             let config = load_config(&dir)?;
-            let (_, path) = work_and_db(&dir, &config, db)?;
+            let (work, path) = work_and_db(&dir, &config, db)?;
             let mut questions = Vec::new();
             // Absence of an items database means the bot has not created tasks.
             if path.exists() {
@@ -529,19 +529,26 @@ pub(super) fn decision_rows(dirs: Vec<PathBuf>, db: Option<&Path>) -> Result<Val
                 .collect::<Vec<_>>();
             let memory_proposals = super::memory_maintenance::pending(&dir, &config)?;
             let mut native_chat = None;
-            if dir.join(".run.lock").exists() && try_run_lock(&dir)?.is_none() {
+            let mut native_permissions = Vec::new();
+            let busy = {
+                let _queue = chat_queue::lock(&dir)?;
+                dir.join(".run.lock").exists() && try_run_lock(&dir)?.is_none()
+            };
+            if busy {
                 if let Some(run) = ops::history(&dir)?
                     .into_iter()
                     .next()
                     .filter(|r| r.status == "running" && r.trigger == "chat")
                 {
-                    native_chat = Some(
-                        json!({"thread":run.thread,"status":"active_native_chat","permission_status":"unknown_native_engine_ui"}),
-                    );
+                    native_chat = Some(json!({"thread":run.thread,"status":"active_native_chat"}));
+                    native_permissions = super::native_permissions::pending_tools(&work, run.id)
+                        .into_iter()
+                        .map(|tool| json!({"thread":run.thread,"agent":run.agent,"tool":tool}))
+                        .collect();
                 }
             }
             Ok(Some(
-                json!({"bot":config.id,"dir":dir,"questions":questions,"automation_proposals":proposals,"memory_proposals":memory_proposals,"native_chat":native_chat}),
+                json!({"bot":config.id,"dir":dir,"questions":questions,"automation_proposals":proposals,"memory_proposals":memory_proposals,"native_chat":native_chat,"native_permissions":native_permissions}),
             ))
         })();
         match entry {
